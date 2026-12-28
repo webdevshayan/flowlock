@@ -86,7 +86,7 @@ export function decodeHranaValue(cell: unknown): unknown {
 }
 
 export interface PipelineResultRow {
-  cols: string[];
+  cols: Array<string | { name?: unknown }>;
   rows: unknown[][];
 }
 
@@ -107,8 +107,17 @@ export function decodeResultRow(result: PipelineResultRow): Record<string, unkno
   return result.rows.map((row) => {
     const record: Record<string, unknown> = {};
     result.cols.forEach((col, index) => {
-      const cell = row[index];
-      record[col] = decodeHranaValue(cell);
+      // The live pipeline API returns column names either as plain strings or
+      // as `{name}` objects (Hrana v2 allows both); only the string form was
+      // ever handled, which mis-keyed every column and made lookups return
+      // null — caught against a real Turso database.
+      const name =
+        typeof col === "string"
+          ? col
+          : typeof (col as { name?: unknown }).name === "string"
+            ? ((col as { name: string }).name)
+            : String(col);
+      record[name] = decodeHranaValue(row[index]);
     });
     return record;
   });
