@@ -114,6 +114,23 @@ export function decodeResultRow(result: PipelineResultRow): Record<string, unkno
   });
 }
 
+/**
+ * Encode plain JS values as Hrana protocol Values. The pipeline API rejects raw
+ * JSON scalars with "invalid type: integer `…`, expected internally tagged enum
+ * Value", so every arg must be tagged. Caught only against a live Turso — the
+ * unit suite covers decoding, and encoding passed through untouched.
+ */
+export function encodeHranaArgs(args: unknown[]): unknown[] {
+  return args.map((value) => {
+    if (value === null || value === undefined) return { type: "null" };
+    if (typeof value === "number") {
+      return Number.isInteger(value) ? { type: "integer", value } : { type: "float", value };
+    }
+    if (typeof value === "boolean") return { type: "bool", value };
+    return { type: "text", value: String(value) };
+  });
+}
+
 export class TursoStore implements Store {
   readonly mode = "turso" as const;
   private readonly endpoint: string;
@@ -155,7 +172,7 @@ export class TursoStore implements Store {
     const body: PipelineRequestBody = {
       requests: statements.map((statement) => ({
         type: "execute",
-        stmt: { sql: statement.sql, args: statement.args ?? [] },
+        stmt: { sql: statement.sql, args: encodeHranaArgs(statement.args ?? []) },
       })),
     };
     const response = await this.fetchImpl(this.endpoint, {
