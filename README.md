@@ -104,12 +104,16 @@ The scheduler runs in tiny steps that an external clock pokes. `POST /api/schedu
 {"claimed": 1, "ran": 1, "failed": 0, "results": [{"workflow_id": "…", "run_id": "…", "ok": true}]}
 ```
 
-`vercel.json` declares an every-minute Vercel cron for the tick endpoint. **Vercel Hobby plans cap crons at daily**, so for free 24/7 listening point any external every-minute cron at the tick URL instead — e.g. a cron-job.org job hitting `POST https://your-app.vercel.app/api/scheduler/tick` every minute, or a GitHub Actions workflow with `schedule: [{cron: "* * * * *"}]`:
+`vercel.json` declares an every-minute Vercel cron for the tick endpoint. **Vercel Hobby plans cap crons at daily**, so for free 24/7 listening point any external every-minute cron at the tick URL instead — e.g. a cron-job.org job hitting `POST https://your-app.vercel.app/api/scheduler/tick` every minute, or a GitHub Actions workflow with `schedule: [{cron: "0 6 * * *"}]`:
+
+Vercel Hobby plans cap crons at one run per day, so the vercel.json cron is a daily fallback; the GitHub Actions scheduler heartbeat (`.github/workflows/scheduler.yml`) POSTs `/api/scheduler/tick` every 5 minutes for 24/7 granularity, and any external every-minute cron can hit the same URL for finer precision.
 
 ```yaml
 on:
   schedule:
-    - cron: "* * * * *"
+    - cron: "0 6 * * *"
+
+Vercel Hobby plans cap crons at one run per day, so the vercel.json cron is a daily fallback; the GitHub Actions scheduler heartbeat (`.github/workflows/scheduler.yml`) POSTs `/api/scheduler/tick` every 5 minutes for 24/7 granularity, and any external every-minute cron can hit the same URL for finer precision.
 jobs:
   tick:
     runs-on: ubuntu-latest

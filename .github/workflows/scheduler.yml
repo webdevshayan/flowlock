@@ -1,0 +1,11 @@
+name: Scheduler heartbeat
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tick the scheduler (claims due scheduled runs)
+        run: curl -sS -m 30 -X POST https://flowlock-shayan.vercel.app/api/scheduler/tick
