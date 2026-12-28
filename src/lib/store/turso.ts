@@ -129,19 +129,22 @@ export class TursoStore implements Store {
 
   async init(): Promise<void> {
     this.initPromise ??= (async () => {
-      await this.pipeline(MIGRATION_STATEMENTS.map((sql) => ({ sql, args: [] })));
-      // Legacy-database patch: workflows.user_id was added after v0.1. Fresh
-      // databases already have the column (CREATE TABLE above), so this ALTER
-      // fails with "duplicate column name" and is swallowed. SQLite has no
-      // ADD COLUMN IF NOT EXISTS; see migrations.ts for the rationale.
+      // Legacy-database patch first: workflows.user_id was added after v0.1, and
+      // MIGRATION_STATEMENTS below creates an index on that column — so on a
+      // pre-v0.2 database the column must exist before the batch runs, or the
+      // index statement fails the whole pipeline. Fresh databases don't have the
+      // table yet, so "no such table" is swallowed too (the batch below creates
+      // workflows with the column included). SQLite has no ADD COLUMN IF NOT
+      // EXISTS; see migrations.ts for the rationale.
       try {
         await this.pipeline([{ sql: "ALTER TABLE workflows ADD COLUMN user_id TEXT", args: [] }]);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        if (!/duplicate column/i.test(message)) {
+        if (!/duplicate column|no such table/i.test(message)) {
           throw err;
         }
       }
+      await this.pipeline(MIGRATION_STATEMENTS.map((sql) => ({ sql, args: [] })));
     })();
     await this.initPromise;
   }
