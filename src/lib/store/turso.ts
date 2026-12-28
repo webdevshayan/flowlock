@@ -124,7 +124,12 @@ export function encodeHranaArgs(args: unknown[]): unknown[] {
   return args.map((value) => {
     if (value === null || value === undefined) return { type: "null" };
     if (typeof value === "number") {
-      return Number.isInteger(value) ? { type: "integer", value } : { type: "float", value };
+      // The live pipeline API deserializes integer values from JSON strings
+      // (i64-safe encoding): a JSON number fails with "expected a borrowed
+      // string". Floats stay JSON numbers.
+      return Number.isInteger(value)
+        ? { type: "integer", value: String(value) }
+        : { type: "float", value };
     }
     if (typeof value === "boolean") return { type: "bool", value };
     return { type: "text", value: String(value) };
