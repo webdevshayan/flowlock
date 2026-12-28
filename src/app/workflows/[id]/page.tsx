@@ -78,6 +78,11 @@ export default async function WorkflowDetailPage({ params, searchParams }: PageP
         <Link href="/workflows">← all workflows</Link>
       </p>
       <h1>{workflow.name}</h1>
+      <p>
+        <Link href={`/workflows/${workflow.id}/edit`} className="fl-page-editor-link">
+          Open visual editor →
+        </Link>
+      </p>
       <dl className="meta-grid">
         <dt>Workflow id</dt>
         <dd className="mono">{workflow.id}</dd>
@@ -180,7 +185,9 @@ export default async function WorkflowDetailPage({ params, searchParams }: PageP
       <h2>Deploy new revision</h2>
       <p className="muted">
         The new definition is appended as the next revision; previous revisions are untouched.
-        Deploying a schedule-trigger definition also re-arms the schedule from now.
+        Deploying a schedule-trigger definition also re-arms the schedule from now. Prefer a
+        canvas? <Link href={`/workflows/${workflow.id}/edit`}>Edit this workflow in the visual
+        editor</Link> — it compiles the drawing into the same revision pipeline.
       </p>
       <form method="post" action={`/api/workflows/${workflow.id}/revisions`} className="form">
         <label htmlFor="definition">Definition (JSON)</label>

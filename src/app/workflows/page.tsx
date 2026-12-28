@@ -50,12 +50,14 @@ export default async function WorkflowsPage() {
       <h1>Workflows</h1>
       <p className="muted">
         Your automations. Deploy changes by adding a new revision — nothing is ever edited in
-        place. Create a new one with the <Link href="/workflows/new">automation builder</Link>.
+        place. Create a new one with the <Link href="/workflows/new">automation builder</Link> or
+        start from the <Link href="/workflows/new#or-draw-it">visual editor</Link>.
       </p>
       {workflows.length === 0 ? (
         <p>
           No workflows yet. Build one with the{" "}
-          <Link href="/workflows/new">automation builder</Link> or POST to{" "}
+          <Link href="/workflows/new">automation builder</Link>, draw one in the{" "}
+          <Link href="/workflows/new">visual editor</Link>, or POST to{" "}
           <code>/api/workflows</code> (see the <Link href="/">quick start</Link>).
         </p>
       ) : (
@@ -83,6 +85,8 @@ export default async function WorkflowsPage() {
                   <td className="mono">{workflow.id}</td>
                   <td>
                     <Link href={`/workflows/${workflow.id}`}>detail</Link>
+                    {" · "}
+                    <Link href={`/workflows/${workflow.id}/edit`}>editor</Link>
                   </td>
                 </tr>
               ))}

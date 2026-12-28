@@ -20,8 +20,10 @@ import { mkdir, appendFile, readFile } from "node:fs/promises";
 import path from "node:path";
 import { newId } from "../ids";
 import { ConflictError, ValidationError } from "../errors";
+import { parseLayout } from "../graph";
 import type { Definition, RunStatus, ScheduleSpec, StepLogEntry } from "../schema";
 import type {
+  LayoutMap,
   RevisionRecord,
   RunRecord,
   RunUpdate,
@@ -88,6 +90,12 @@ type ScheduleJsonlRecord = {
   enabled: number;
 };
 type ScheduleDeleteJsonlRecord = { kind: "schedule_delete"; workflow_id: string };
+type LayoutJsonlRecord = {
+  kind: "layout";
+  workflow_id: string;
+  layout: Record<string, { x: number; y: number }>;
+  updated_at: string;
+};
 type JsonlRecord =
   | WorkflowJsonlRecord
   | RevisionJsonlRecord
@@ -96,7 +104,8 @@ type JsonlRecord =
   | SessionJsonlRecord
   | SessionDeleteJsonlRecord
   | ScheduleJsonlRecord
-  | ScheduleDeleteJsonlRecord;
+  | ScheduleDeleteJsonlRecord
+  | LayoutJsonlRecord;
 
 function isWorkflowRecord(record: JsonlRecord): record is WorkflowJsonlRecord {
   return record.kind === "workflow";
@@ -166,6 +175,8 @@ export class JsonlStore implements Store {
   private readonly sessions = new Map<string, SessionRecord>();
   /** Keyed by workflow_id: one schedule row per workflow (upsert semantics). */
   private readonly schedules = new Map<string, ScheduleRecord>();
+  /** Keyed by workflow_id: saved visual-editor canvas positions (replaceable). */
+  private readonly layouts = new Map<string, LayoutMap>();
   /**
    * In-process mutex serializing schedule claims. JSONL dev mode is
    * single-instance, so process-local serialization is sufficient there;
@@ -193,6 +204,7 @@ export class JsonlStore implements Store {
     this.users.clear();
     this.sessions.clear();
     this.schedules.clear();
+    this.layouts.clear();
     let content = "";
     try {
       content = await readFile(this.filePath, "utf8");
@@ -292,6 +304,11 @@ export class JsonlStore implements Store {
     }
     if (isScheduleDeleteRecord(record)) {
       this.schedules.delete(record.workflow_id);
+      return;
+    }
+    if (record.kind === "layout") {
+      const layout = parseLayout(record.layout);
+      this.layouts.set(record.workflow_id, layout);
       return;
     }
   }
@@ -646,5 +663,23 @@ export class JsonlStore implements Store {
       last_run_at: existing.last_run_at,
       enabled: patch.enabled ?? existing.enabled,
     });
+  }
+
+  // --- visual editor layout ---
+
+  async getLayout(workflowId: string): Promise<LayoutMap | null> {
+    await this.sync();
+    return this.layouts.get(workflowId) ?? null;
+  }
+
+  async saveLayout(workflowId: string, layout: LayoutMap): Promise<void> {
+    await this.sync();
+    const record: LayoutJsonlRecord = {
+      kind: "layout",
+      workflow_id: workflowId,
+      layout,
+      updated_at: new Date().toISOString(),
+    };
+    await this.append(record);
   }
 }

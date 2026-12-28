@@ -62,6 +62,14 @@ CREATE TABLE IF NOT EXISTS schedules (
   enabled INTEGER NOT NULL DEFAULT 1
 );
 
+-- Saved canvas positions for the visual editor (workflow_id -> layout JSON).
+-- UI state, NOT immutable revision data: rows are replaced on every save.
+CREATE TABLE IF NOT EXISTS workflow_layouts (
+  workflow_id TEXT PRIMARY KEY,
+  layout TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_revisions_workflow_rev
 ON revisions(workflow_id, rev);
 

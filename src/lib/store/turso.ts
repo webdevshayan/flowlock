@@ -13,6 +13,7 @@ import { safeStringify } from "../stringify";
 import type { Definition, RunStatus, ScheduleSpec, StepLogEntry } from "../schema";
 import { MIGRATION_STATEMENTS } from "./migrations";
 import type {
+  LayoutMap,
   RevisionRecord,
   RunRecord,
   RunUpdate,
@@ -22,6 +23,7 @@ import type {
   UserRecord,
   WorkflowRecord,
 } from "./types";
+import { parseLayout } from "../graph";
 
 /**
  * Convert a Turso database URL into the pipeline endpoint.
@@ -672,5 +674,32 @@ export class TursoStore implements Store {
         scheduleId,
       ]);
     }
+  }
+
+  // --- visual editor layout ---
+
+  async getLayout(workflowId: string): Promise<LayoutMap | null> {
+    const rows = await this.query(
+      "SELECT layout FROM workflow_layouts WHERE workflow_id = ?",
+      [workflowId]
+    );
+    const raw = rows[0]?.["layout"];
+    if (typeof raw !== "string") return null;
+    try {
+      return parseLayout(JSON.parse(raw) as unknown);
+    } catch {
+      return null;
+    }
+  }
+
+  async saveLayout(workflowId: string, layout: LayoutMap): Promise<void> {
+    await this.execute(
+      `INSERT INTO workflow_layouts (workflow_id, layout, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(workflow_id) DO UPDATE SET
+         layout = excluded.layout,
+         updated_at = excluded.updated_at`,
+      [workflowId, safeStringify(layout), new Date().toISOString()]
+    );
   }
 }

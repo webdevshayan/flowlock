@@ -61,6 +61,11 @@ export const MIGRATION_STATEMENTS: readonly string[] = [
   last_run_at INTEGER,
   enabled INTEGER NOT NULL DEFAULT 1
 )`,
+  `CREATE TABLE IF NOT EXISTS workflow_layouts (
+  workflow_id TEXT PRIMARY KEY,
+  layout TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_revisions_workflow_rev
 ON revisions(workflow_id, rev)`,
   `CREATE INDEX IF NOT EXISTS idx_runs_workflow

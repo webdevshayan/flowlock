@@ -5,6 +5,7 @@
  */
 
 import type { Definition, RunStatus, ScheduleSpec, StepLogEntry } from "../schema";
+import type { LayoutMap } from "../graph";
 
 export interface WorkflowRecord {
   id: string;
@@ -86,6 +87,13 @@ export interface ScheduleRecord {
   enabled: number;
 }
 
+/**
+ * Saved canvas positions for the visual editor, keyed by graph node id.
+ * Layout is UI state — NOT immutable revision data — so it may be replaced
+ * freely (same contract class as schedules).
+ */
+export type { LayoutMap };
+
 export interface Store {
   readonly mode: "turso" | "jsonl";
   /** Idempotent schema creation (CREATE ... IF NOT EXISTS). */
@@ -157,4 +165,11 @@ export interface Store {
    * pulling next_run_at into the past to make a tick fire immediately).
    */
   updateSchedule(scheduleId: string, patch: { next_run_at?: number; enabled?: number }): Promise<void>;
+
+  // --- visual editor layout (UI state, replaceable) ---
+
+  /** Saved canvas positions for the workflow, or null when none saved. */
+  getLayout(workflowId: string): Promise<LayoutMap | null>;
+  /** Replace the workflow's saved canvas positions (upsert semantics). */
+  saveLayout(workflowId: string, layout: LayoutMap): Promise<void>;
 }

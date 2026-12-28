@@ -125,6 +125,19 @@ jobs:
 
 Note on stores: the Turso claim is a single conditional statement — production-safe across instances. The JSONL dev store guards claims with an in-process lock, which is only sound because JSONL dev mode is single-instance by design.
 
+## Visual editor
+
+Every workflow has a drag-and-drop canvas at `/workflows/{id}/edit` (linked from the workflows list and the workflow detail page; `/workflows/new` can also start one from scratch).
+
+- **Palette → canvas.** Drag a card from the left palette onto the canvas (or click it) — Triggers (webhook / manual / schedule), Actions (HTTP request / transform), Logic (condition). Each card shows a live summary of its config.
+- **Connect one node to the next.** Drag between handles to build the chain. Condition nodes expose two labelled source handles, `then` and `else`. Invalid connections are rejected live: triggers can't receive edges, steps can't fan out or merge (the flow is a chain, not a mesh), and a condition's `then`/`else` handle each connect to exactly one node.
+- **Config drawer.** Selecting a node opens a drawer with its fields (method, URL, headers JSON, body, timeout, template, condition operands, schedule spec) and inline help. Webhook nodes show their public endpoint.
+- **Deploy.** The `Deploy changes` button compiles the drawing into the next immutable revision (server-side validation runs again — the canvas cannot deploy anything the JSON path can't). Deploy refuses with a specific message when the graph is invalid (unconnected step, missing trigger, loop, unlabelled branch, bad URL/spec).
+- **Run latest with badges.** `Run latest` executes the deployed revision and pins every audit step onto its canvas node — green/red badges per step, plus a bottom audit panel with timings, output previews and a link to the full run record.
+- **Layout persists.** Node positions autosave (debounced `PUT /api/workflows/{id}/layout`) and are UI state only — they never touch the immutable revisions. JSON-deployed workflows decompile into a graph automatically, with ids preserved when present, so they open on the canvas too.
+
+Node ids (`webhook_1`, `http_2`, ...) double as output aliases: a transform can reference `{{outputs.http_1.body_json.value}}` exactly like the JSON path. Both branches of a condition must contain at least one step (use a transform as a no-op).
+
 ## Node types
 
 A definition is a JSON object with a `nodes` array. The first node must be the single `trigger`.
@@ -166,6 +179,8 @@ Every step logs `{index, type, ok, ms, output_preview (≈500 chars), error?}`. 
 | `POST` | `/api/workflows/{id}/runs` | session | Execute synchronously: `{input?, revision_id?}`; defaults to latest revision. Returns the final run record with its step log. |
 | `GET` | `/api/runs/{id}` | session | Run detail: status, input, parsed step log, error, timestamps. |
 | `POST` | `/api/hooks/{workflowId}` | **public** | Webhook trigger: runs the latest revision with the body as input (JSON parsed; other content types wrapped as `{raw: "..."}`). `404` unknown workflow; `409` no revisions or no webhook trigger. |
+| `GET` | `/api/workflows/{id}/layout` | session | Saved visual-editor canvas positions (`{layout}` or `{}`) — UI state, not revision data. |
+| `PUT` | `/api/workflows/{id}/layout` | session | Replace the canvas layout: `{layout: {nodeId: {x, y}}}`. Invalid ids/positions are dropped silently; ~50KB cap. |
 | `POST` | `/api/scheduler/tick` | public, optional bearer | Executes due schedules (cap 25). See *24/7 listening*. |
 | any of `PATCH`/`PUT`/`DELETE` | any workflow, revision or run endpoint | — | `405` with `{"error": "immutable by design"}` and an `Allow` header. |
 
@@ -180,6 +195,7 @@ runs(id TEXT PK, workflow_id, revision_id, status, input TEXT JSON, steps TEXT J
 users(id TEXT PK, email UNIQUE, password_hash "scrypt$N$r$p$salt$hash", role 'owner'|'member', created_at INTEGER)
 sessions(id TEXT PK, user_id, token_hash SHA-256, expires_at INTEGER, created_at INTEGER)
 schedules(id TEXT PK, workflow_id UNIQUE, revision_id, spec TEXT JSON, next_run_at INTEGER, last_run_at INTEGER NULL, enabled INTEGER)
+workflow_layouts(workflow_id PK UNIQUE, layout TEXT JSON, updated_at TEXT)  -- visual editor UI state, replaceable
 ```
 
 `revisions` carries SQLite triggers that `RAISE(ABORT)` on `UPDATE`/`DELETE` (see `migrations/001_init.sql` and `src/lib/store/migrations.ts`, which a test keeps in sync). A `(workflow_id, rev)` unique index protects the append sequence. `status` is one of `queued | running | success | failed` — since runs execute synchronously, `queued` is the insertion state and the final row always lands on `success` or `failed`. The `schedules` table is engine-internal scheduling state, deliberately NOT covered by the immutability contract: rows are replaced on every deploy and rewritten on every tick claim. Passwords use scrypt (N=16384, r=8, p=1, random 16-byte salt, `timingSafeEqual` verification); session tokens are 32 random bytes and only their SHA-256 is stored.
@@ -189,7 +205,7 @@ Storage: Turso over `POST https://{dbHost}/v2/pipeline` with `Authorization: Bea
 ## Development
 
 ```bash
-npm test          # vitest: engine, SSRF, storage, auth, scheduler/cron, API contracts, migration SQL on node:sqlite
+npm test          # vitest: engine, SSRF, storage, auth, scheduler/cron, graph compiler, API contracts, migration SQL on node:sqlite
 npx tsc --noEmit  # strict TypeScript, zero `any`
 npm run build     # Next.js production build
 ```
@@ -206,6 +222,8 @@ Requires Node >= 22.13 (the migration tests use the built-in `node:sqlite`).
 - **Registration has no email verification** — it's a plain POST; the owner controls whether registration is open at all via `FLOWLOCK_REGISTRATION`.
 - **Roles are labels, not permissions yet** — owner/member is recorded (first user = owner), but every signed-in user currently has the same capabilities over their own workflows; legacy unowned workflows are visible to all signed-in users.
 - **No code-node / custom JS.** By design.
+- **The visual graph is a chain.** Branching is condition-only, no fan-in merges and no loops on the canvas — merge-style topologies still work through the JSON API's nested conditions but are not drawable (yet).
+- **The editor deploys revisions rather than running drafts.** "Run latest" executes the deployed revision; a draft with unsaved changes must be deployed first. This keeps every run auditable against an exact immutable revision.
 
 ## License
 

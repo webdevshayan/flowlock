@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { requireUserPage } from "@/lib/session-server";
 import BuilderForm from "./builder-form";
+import StartVisualForm from "./start-visual-form";
 
 export const dynamic = "force-dynamic";
 
@@ -16,6 +17,13 @@ export default async function NewWorkflowPage(): Promise<ReactNode> {
         revision, never an edit.
       </p>
       <BuilderForm />
+
+      <h2 id="or-draw-it">Or draw it</h2>
+      <p className="muted">
+        Prefer a canvas? Create the workflow and build it with drag-and-drop nodes — triggers,
+        HTTP requests, conditions — then deploy from the editor.
+      </p>
+      <StartVisualForm />
     </article>
   );
 }
