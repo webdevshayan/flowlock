@@ -8,15 +8,18 @@
  */
 
 import { newId } from "../ids";
-import { ValidationError } from "../errors";
+import { ConflictError, ValidationError } from "../errors";
 import { safeStringify } from "../stringify";
-import type { Definition, RunStatus, StepLogEntry } from "../schema";
+import type { Definition, RunStatus, ScheduleSpec, StepLogEntry } from "../schema";
 import { MIGRATION_STATEMENTS } from "./migrations";
 import type {
   RevisionRecord,
   RunRecord,
   RunUpdate,
+  ScheduleRecord,
+  SessionRecord,
   Store,
+  UserRecord,
   WorkflowRecord,
 } from "./types";
 
@@ -127,6 +130,18 @@ export class TursoStore implements Store {
   async init(): Promise<void> {
     this.initPromise ??= (async () => {
       await this.pipeline(MIGRATION_STATEMENTS.map((sql) => ({ sql, args: [] })));
+      // Legacy-database patch: workflows.user_id was added after v0.1. Fresh
+      // databases already have the column (CREATE TABLE above), so this ALTER
+      // fails with "duplicate column name" and is swallowed. SQLite has no
+      // ADD COLUMN IF NOT EXISTS; see migrations.ts for the rationale.
+      try {
+        await this.pipeline([{ sql: "ALTER TABLE workflows ADD COLUMN user_id TEXT", args: [] }]);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (!/duplicate column/i.test(message)) {
+          throw err;
+        }
+      }
     })();
     await this.initPromise;
   }
@@ -186,26 +201,26 @@ export class TursoStore implements Store {
     await this.pipeline([{ sql, args }]);
   }
 
-  async createWorkflow(name: string): Promise<WorkflowRecord> {
+  async createWorkflow(name: string, userId: string | null): Promise<WorkflowRecord> {
     if (name.trim() === "") throw new ValidationError("workflow name must not be empty");
     const id = newId();
     const created_at = new Date().toISOString();
-    await this.execute("INSERT INTO workflows (id, name, created_at) VALUES (?, ?, ?)", [
-      id,
-      name,
-      created_at,
-    ]);
-    return { id, name, created_at };
+    await this.execute(
+      "INSERT INTO workflows (id, name, created_at, user_id) VALUES (?, ?, ?, ?)",
+      [id, name, created_at, userId]
+    );
+    return { id, name, created_at, user_id: userId };
   }
 
   async getWorkflow(id: string): Promise<WorkflowRecord | null> {
-    const rows = await this.query("SELECT id, name, created_at FROM workflows WHERE id = ?", [id]);
+    const rows = await this.query("SELECT id, name, created_at, user_id FROM workflows WHERE id = ?", [id]);
     return this.toWorkflow(rows[0]);
   }
 
-  async listWorkflows(): Promise<WorkflowRecord[]> {
+  async listWorkflows(userId: string): Promise<WorkflowRecord[]> {
     const rows = await this.query(
-      "SELECT id, name, created_at FROM workflows ORDER BY created_at DESC"
+      "SELECT id, name, created_at, user_id FROM workflows WHERE user_id IS NULL OR user_id = ? ORDER BY created_at DESC",
+      [userId]
     );
     return rows.map((row) => this.toWorkflow(row) as WorkflowRecord);
   }
@@ -217,6 +232,7 @@ export class TursoStore implements Store {
       id: row["id"],
       name: row["name"],
       created_at: typeof row["created_at"] === "string" ? row["created_at"] : "",
+      user_id: typeof row["user_id"] === "string" ? row["user_id"] : null,
     };
   }
 
@@ -233,6 +249,24 @@ export class TursoStore implements Store {
       }
     }
     return counts;
+  }
+
+  async latestRevisions(): Promise<Record<string, RevisionRecord>> {
+    const rows = await this.query(
+      `SELECT r.id, r.workflow_id, r.rev, r.definition, r.note, r.created_at
+       FROM revisions r
+       JOIN (
+         SELECT workflow_id, MAX(rev) AS max_rev FROM revisions GROUP BY workflow_id
+       ) m ON r.workflow_id = m.workflow_id AND r.rev = m.max_rev`
+    );
+    const latest: Record<string, RevisionRecord> = {};
+    for (const row of rows) {
+      const revision = this.toRevision(row);
+      if (revision !== null) {
+        latest[revision.workflow_id] = revision;
+      }
+    }
+    return latest;
   }
 
   async createRevision(
@@ -383,5 +417,226 @@ export class TursoStore implements Store {
       started_at: typeof row["started_at"] === "string" ? row["started_at"] : null,
       finished_at: typeof row["finished_at"] === "string" ? row["finished_at"] : null,
     };
+  }
+
+  // --- auth ---
+
+  async createUser(email: string, passwordHash: string, role: "owner" | "member"): Promise<UserRecord> {
+    const id = newId();
+    const created_at = Date.now();
+    try {
+      await this.execute(
+        "INSERT INTO users (id, email, password_hash, role, created_at) VALUES (?, ?, ?, ?, ?)",
+        [id, email.trim().toLowerCase(), passwordHash, role, created_at]
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE constraint failed/i.test(message)) {
+        throw new ConflictError("email is already registered");
+      }
+      throw err;
+    }
+    return { id, email: email.trim().toLowerCase(), password_hash: passwordHash, role, created_at };
+  }
+
+  private toUser(row: Record<string, unknown> | undefined): UserRecord | null {
+    if (row === undefined) return null;
+    if (
+      typeof row["id"] !== "string" ||
+      typeof row["email"] !== "string" ||
+      typeof row["password_hash"] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      id: row["id"],
+      email: row["email"],
+      password_hash: row["password_hash"],
+      role: row["role"] === "owner" ? "owner" : "member",
+      created_at: typeof row["created_at"] === "number" ? row["created_at"] : Number(row["created_at"] ?? 0),
+    };
+  }
+
+  async getUserByEmail(email: string): Promise<UserRecord | null> {
+    const rows = await this.query(
+      "SELECT id, email, password_hash, role, created_at FROM users WHERE email = ?",
+      [email.trim().toLowerCase()]
+    );
+    return this.toUser(rows[0]);
+  }
+
+  async getUser(id: string): Promise<UserRecord | null> {
+    const rows = await this.query(
+      "SELECT id, email, password_hash, role, created_at FROM users WHERE id = ?",
+      [id]
+    );
+    return this.toUser(rows[0]);
+  }
+
+  async countUsers(): Promise<number> {
+    const rows = await this.query("SELECT COUNT(*) AS count FROM users");
+    const count = rows[0]?.["count"];
+    return typeof count === "number" ? count : 0;
+  }
+
+  private toSession(row: Record<string, unknown> | undefined): SessionRecord | null {
+    if (row === undefined) return null;
+    if (
+      typeof row["id"] !== "string" ||
+      typeof row["user_id"] !== "string" ||
+      typeof row["token_hash"] !== "string"
+    ) {
+      return null;
+    }
+    return {
+      id: row["id"],
+      user_id: row["user_id"],
+      token_hash: row["token_hash"],
+      expires_at: typeof row["expires_at"] === "number" ? row["expires_at"] : Number(row["expires_at"] ?? 0),
+      created_at: typeof row["created_at"] === "number" ? row["created_at"] : Number(row["created_at"] ?? 0),
+    };
+  }
+
+  async createSession(userId: string, tokenHash: string, expiresAtMs: number): Promise<SessionRecord> {
+    const id = newId();
+    const created_at = Date.now();
+    await this.execute(
+      "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+      [id, userId, tokenHash, expiresAtMs, created_at]
+    );
+    return { id, user_id: userId, token_hash: tokenHash, expires_at: expiresAtMs, created_at };
+  }
+
+  async getSessionByTokenHash(tokenHash: string): Promise<SessionRecord | null> {
+    const rows = await this.query(
+      "SELECT id, user_id, token_hash, expires_at, created_at FROM sessions WHERE token_hash = ?",
+      [tokenHash]
+    );
+    return this.toSession(rows[0]);
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.execute("DELETE FROM sessions WHERE id = ?", [sessionId]);
+  }
+
+  async deleteExpiredSessions(userId: string, nowMs: number): Promise<void> {
+    await this.execute("DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?", [userId, nowMs]);
+  }
+
+  // --- schedules (engine-internal state) ---
+
+  private toSchedule(row: Record<string, unknown> | undefined): ScheduleRecord | null {
+    if (row === undefined) return null;
+    if (
+      typeof row["id"] !== "string" ||
+      typeof row["workflow_id"] !== "string" ||
+      typeof row["revision_id"] !== "string" ||
+      typeof row["next_run_at"] !== "number"
+    ) {
+      return null;
+    }
+    let spec: ScheduleSpec;
+    try {
+      const parsed = JSON.parse(typeof row["spec"] === "string" ? row["spec"] : "null") as unknown;
+      if (parsed === null || typeof parsed !== "object") throw new Error("not an object");
+      spec = parsed as ScheduleSpec;
+    } catch {
+      throw new Error("stored schedule spec is not valid JSON");
+    }
+    return {
+      id: row["id"],
+      workflow_id: row["workflow_id"],
+      revision_id: row["revision_id"],
+      spec,
+      next_run_at: row["next_run_at"],
+      last_run_at: typeof row["last_run_at"] === "number" ? row["last_run_at"] : null,
+      enabled: row["enabled"] === 0 ? 0 : 1,
+    };
+  }
+
+  private static readonly SCHEDULE_COLUMNS =
+    "id, workflow_id, revision_id, spec, next_run_at, last_run_at, enabled";
+
+  async upsertSchedule(record: ScheduleRecord): Promise<void> {
+    await this.execute(
+      `INSERT INTO schedules (id, workflow_id, revision_id, spec, next_run_at, last_run_at, enabled)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(workflow_id) DO UPDATE SET
+         id = excluded.id,
+         revision_id = excluded.revision_id,
+         spec = excluded.spec,
+         next_run_at = excluded.next_run_at,
+         last_run_at = excluded.last_run_at,
+         enabled = excluded.enabled`,
+      [
+        record.id,
+        record.workflow_id,
+        record.revision_id,
+        safeStringify(record.spec),
+        record.next_run_at,
+        record.last_run_at,
+        record.enabled,
+      ]
+    );
+  }
+
+  async clearSchedule(workflowId: string): Promise<void> {
+    await this.execute("DELETE FROM schedules WHERE workflow_id = ?", [workflowId]);
+  }
+
+  async listSchedules(): Promise<ScheduleRecord[]> {
+    const rows = await this.query(`SELECT ${TursoStore.SCHEDULE_COLUMNS} FROM schedules`);
+    return rows.map((row) => this.toSchedule(row) as ScheduleRecord);
+  }
+
+  async getScheduleByWorkflowId(workflowId: string): Promise<ScheduleRecord | null> {
+    const rows = await this.query(
+      `SELECT ${TursoStore.SCHEDULE_COLUMNS} FROM schedules WHERE workflow_id = ?`,
+      [workflowId]
+    );
+    return this.toSchedule(rows[0]);
+  }
+
+  async listDueSchedules(nowMs: number, limit: number): Promise<ScheduleRecord[]> {
+    const rows = await this.query(
+      `SELECT ${TursoStore.SCHEDULE_COLUMNS} FROM schedules
+       WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at ASC LIMIT ?`,
+      [nowMs, Math.max(0, Math.floor(limit))]
+    );
+    return rows.map((row) => this.toSchedule(row) as ScheduleRecord);
+  }
+
+  async claimDueSchedule(
+    scheduleId: string,
+    nowMs: number,
+    nextRunAtMs: number
+  ): Promise<ScheduleRecord | null> {
+    // Atomic claim: exactly one caller's UPDATE matches while the row is
+    // still due; RETURNING distinguishes the winner from the losers.
+    const rows = await this.query(
+      `UPDATE schedules SET next_run_at = ?, last_run_at = ?
+       WHERE id = ? AND enabled = 1 AND next_run_at <= ?
+       RETURNING ${TursoStore.SCHEDULE_COLUMNS}`,
+      [nextRunAtMs, nowMs, scheduleId, nowMs]
+    );
+    return this.toSchedule(rows[0]);
+  }
+
+  async updateSchedule(
+    scheduleId: string,
+    patch: { next_run_at?: number; enabled?: number }
+  ): Promise<void> {
+    if (patch.next_run_at !== undefined) {
+      await this.execute("UPDATE schedules SET next_run_at = ? WHERE id = ?", [
+        patch.next_run_at,
+        scheduleId,
+      ]);
+    }
+    if (patch.enabled !== undefined) {
+      await this.execute("UPDATE schedules SET enabled = ? WHERE id = ?", [
+        patch.enabled,
+        scheduleId,
+      ]);
+    }
   }
 }

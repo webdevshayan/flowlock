@@ -34,9 +34,17 @@ export default function LandingPage() {
       <h2>Quick start</h2>
       <ol>
         <li>
-          Create a workflow with an initial definition:
+          <Link href="/signin">Sign in</Link> (or create an account — the first user becomes the
+          owner). Workflows are private to their creator; webhook endpoints stay public so machines
+          can call them.
+        </li>
+        <li>
+          Build an automation in the <Link href="/workflows/new">builder</Link> — pick a webhook,
+          manual or schedule trigger, add steps, and deploy. Or create one via the API with your
+          session cookie:
           <pre>{`curl -X POST "$BASE_URL/api/workflows" \\
   -H "content-type: application/json" \\
+  -H "cookie: flowlock_session=$TOKEN" \\
   -d '{
     "name": "echo",
     "definition": {
@@ -51,6 +59,7 @@ export default function LandingPage() {
           Run it (newer revision by default, or pin one with <code>revision_id</code>):
           <pre>{`curl -X POST "$BASE_URL/api/workflows/$WORKFLOW_ID/runs" \\
   -H "content-type: application/json" \\
+  -H "cookie: flowlock_session=$TOKEN" \\
   -d '{"input": {"name": "world"}}'`}</pre>
         </li>
         <li>
@@ -77,8 +86,8 @@ export default function LandingPage() {
 
       <h2>Browse</h2>
       <p>
-        <Link href="/workflows">View workflows</Link> — read-only. There are no edit or delete
-        controls anywhere in this UI, on purpose.
+        <Link href="/workflows">View workflows</Link> — yours only, read-only. There are no edit or
+        delete controls anywhere in this UI, on purpose.
       </p>
     </article>
   );

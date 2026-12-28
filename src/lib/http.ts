@@ -2,7 +2,7 @@
  * Small helpers shared by every route handler.
  */
 
-import { ValidationError, NotFoundError, ConflictError } from "./errors";
+import { ValidationError, NotFoundError, ConflictError, UnauthorizedError } from "./errors";
 
 export function jsonResponse(
   data: unknown,
@@ -75,6 +75,9 @@ export async function handleRoute(fn: () => Promise<Response>): Promise<Response
     }
     if (err instanceof ConflictError) {
       return errorResponse(409, err.message);
+    }
+    if (err instanceof UnauthorizedError) {
+      return errorResponse(401, err.message);
     }
     console.error("[flowlock] unhandled route error:", err);
     return errorResponse(500, "internal error");

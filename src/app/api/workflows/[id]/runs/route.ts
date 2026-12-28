@@ -3,6 +3,7 @@ import { handleRoute, immutableResponse, jsonResponse, readJsonBody } from "@/li
 import { ConflictError, NotFoundError, ValidationError } from "@/lib/errors";
 import { parseCreateRunBody } from "@/lib/validate";
 import { executeRun } from "@/lib/runner";
+import { assertWorkflowVisible, requireSessionUser } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
 
@@ -14,6 +15,7 @@ interface RouteContext {
 
 export async function GET(request: Request, context: RouteContext): Promise<Response> {
   return handleRoute(async () => {
+    const user = await requireSessionUser(request);
     const { id } = await context.params;
     const revisionId = new URL(request.url).searchParams.get("revision_id");
     const store = getStore();
@@ -22,6 +24,7 @@ export async function GET(request: Request, context: RouteContext): Promise<Resp
     if (workflow === null) {
       throw new NotFoundError(`workflow ${id} not found`);
     }
+    assertWorkflowVisible(user, workflow);
     const runs = await store.listRuns(id, revisionId ?? undefined);
     return jsonResponse({ runs });
   });
@@ -34,6 +37,7 @@ export async function GET(request: Request, context: RouteContext): Promise<Resp
  */
 export async function POST(request: Request, context: RouteContext): Promise<Response> {
   return handleRoute(async () => {
+    const user = await requireSessionUser(request);
     const { id } = await context.params;
     const store = getStore();
     await store.init();
@@ -41,6 +45,7 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     if (workflow === null) {
       throw new NotFoundError(`workflow ${id} not found`);
     }
+    assertWorkflowVisible(user, workflow);
     const body = await readJsonBody(request);
     const parsed = parseCreateRunBody(body);
     let revisionId: string;

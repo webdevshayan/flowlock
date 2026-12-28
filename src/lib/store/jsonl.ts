@@ -1,28 +1,44 @@
 /**
  * Dev fallback store: an append-only JSONL file. Each line is one record
- * (workflow / revision / run); last-wins semantics apply, so a finished run
- * appends a full replacement record. Immutability of revisions is enforced
- * by not exposing any update/delete path.
+ * (workflow / revision / run / user / session / schedule); last-wins
+ * semantics apply, so a finished run appends a full replacement record.
+ * Immutability of revisions is enforced by not exposing any update/delete
+ * path. Deletes that do exist (sessions, schedules) are tombstone records.
  *
  * Every read re-loads the file: the file is the source of truth, so multiple
  * store instances (e.g. Next bundles pages and route handlers separately)
  * and concurrent dev processes always observe a consistent view.
+ *
+ * Concurrency note: the schedule claim (claimDueSchedule) is guarded by an
+ * in-process async lock, which is only safe because JSONL dev mode is
+ * single-instance by design — one Node process owns the file. Multi-instance
+ * deployments must use the Turso store, whose claim is a single conditional
+ * UPDATE ... RETURNING (production-safe).
  */
 
 import { mkdir, appendFile, readFile } from "node:fs/promises";
 import path from "node:path";
 import { newId } from "../ids";
-import { ValidationError } from "../errors";
-import type { Definition, RunStatus, StepLogEntry } from "../schema";
+import { ConflictError, ValidationError } from "../errors";
+import type { Definition, RunStatus, ScheduleSpec, StepLogEntry } from "../schema";
 import type {
   RevisionRecord,
   RunRecord,
   RunUpdate,
+  ScheduleRecord,
+  SessionRecord,
   Store,
+  UserRecord,
   WorkflowRecord,
 } from "./types";
 
-type WorkflowJsonlRecord = { kind: "workflow"; id: string; name: string; created_at: string };
+type WorkflowJsonlRecord = {
+  kind: "workflow";
+  id: string;
+  name: string;
+  created_at: string;
+  user_id: string | null;
+};
 type RevisionJsonlRecord = {
   kind: "revision";
   id: string;
@@ -44,7 +60,43 @@ type RunJsonlRecord = {
   started_at: string | null;
   finished_at: string | null;
 };
-type JsonlRecord = WorkflowJsonlRecord | RevisionJsonlRecord | RunJsonlRecord;
+type UserJsonlRecord = {
+  kind: "user";
+  id: string;
+  email: string;
+  password_hash: string;
+  role: "owner" | "member";
+  created_at: number;
+};
+type SessionJsonlRecord = {
+  kind: "session";
+  id: string;
+  user_id: string;
+  token_hash: string;
+  expires_at: number;
+  created_at: number;
+};
+type SessionDeleteJsonlRecord = { kind: "session_delete"; id: string };
+type ScheduleJsonlRecord = {
+  kind: "schedule";
+  id: string;
+  workflow_id: string;
+  revision_id: string;
+  spec: ScheduleSpec;
+  next_run_at: number;
+  last_run_at: number | null;
+  enabled: number;
+};
+type ScheduleDeleteJsonlRecord = { kind: "schedule_delete"; workflow_id: string };
+type JsonlRecord =
+  | WorkflowJsonlRecord
+  | RevisionJsonlRecord
+  | RunJsonlRecord
+  | UserJsonlRecord
+  | SessionJsonlRecord
+  | SessionDeleteJsonlRecord
+  | ScheduleJsonlRecord
+  | ScheduleDeleteJsonlRecord;
 
 function isWorkflowRecord(record: JsonlRecord): record is WorkflowJsonlRecord {
   return record.kind === "workflow";
@@ -56,6 +108,26 @@ function isRevisionRecord(record: JsonlRecord): record is RevisionJsonlRecord {
 
 function isRunRecord(record: JsonlRecord): record is RunJsonlRecord {
   return record.kind === "run";
+}
+
+function isUserRecord(record: JsonlRecord): record is UserJsonlRecord {
+  return record.kind === "user";
+}
+
+function isSessionRecord(record: JsonlRecord): record is SessionJsonlRecord {
+  return record.kind === "session";
+}
+
+function isSessionDeleteRecord(record: JsonlRecord): record is SessionDeleteJsonlRecord {
+  return record.kind === "session_delete";
+}
+
+function isScheduleRecord(record: JsonlRecord): record is ScheduleJsonlRecord {
+  return record.kind === "schedule";
+}
+
+function isScheduleDeleteRecord(record: JsonlRecord): record is ScheduleDeleteJsonlRecord {
+  return record.kind === "schedule_delete";
 }
 
 function parseRecord(line: string): JsonlRecord | null {
@@ -90,6 +162,16 @@ export class JsonlStore implements Store {
   private readonly workflows = new Map<string, WorkflowRecord>();
   private readonly revisions = new Map<string, RevisionRecord>();
   private readonly runs = new Map<string, RunRecord>();
+  private readonly users = new Map<string, UserRecord>();
+  private readonly sessions = new Map<string, SessionRecord>();
+  /** Keyed by workflow_id: one schedule row per workflow (upsert semantics). */
+  private readonly schedules = new Map<string, ScheduleRecord>();
+  /**
+   * In-process mutex serializing schedule claims. JSONL dev mode is
+   * single-instance, so process-local serialization is sufficient there;
+   * see the class docstring for why Turso is the production-safe claim.
+   */
+  private claimLock: Promise<unknown> = Promise.resolve();
 
   constructor(filePath: string) {
     this.filePath = path.resolve(filePath);
@@ -108,6 +190,9 @@ export class JsonlStore implements Store {
     this.workflows.clear();
     this.revisions.clear();
     this.runs.clear();
+    this.users.clear();
+    this.sessions.clear();
+    this.schedules.clear();
     let content = "";
     try {
       content = await readFile(this.filePath, "utf8");
@@ -129,6 +214,8 @@ export class JsonlStore implements Store {
         id: record.id,
         name: record.name,
         created_at: record.created_at,
+        // Records written before auth carry no user_id: legacy/unowned.
+        user_id: typeof record.user_id === "string" ? record.user_id : null,
       });
       return;
     }
@@ -155,6 +242,57 @@ export class JsonlStore implements Store {
         started_at: record.started_at,
         finished_at: record.finished_at,
       });
+      return;
+    }
+    if (isUserRecord(record)) {
+      this.users.set(record.id, {
+        id: record.id,
+        email: record.email,
+        password_hash: record.password_hash,
+        role: record.role,
+        created_at: record.created_at,
+      });
+      return;
+    }
+    if (isSessionRecord(record)) {
+      this.sessions.set(record.id, {
+        id: record.id,
+        user_id: record.user_id,
+        token_hash: record.token_hash,
+        expires_at: record.expires_at,
+        created_at: record.created_at,
+      });
+      return;
+    }
+    if (isSessionDeleteRecord(record)) {
+      this.sessions.delete(record.id);
+      return;
+    }
+    if (isScheduleRecord(record)) {
+      if (
+        typeof record.id !== "string" ||
+        typeof record.workflow_id !== "string" ||
+        typeof record.revision_id !== "string" ||
+        typeof record.next_run_at !== "number" ||
+        record.spec === null ||
+        typeof record.spec !== "object"
+      ) {
+        return;
+      }
+      this.schedules.set(record.workflow_id, {
+        id: record.id,
+        workflow_id: record.workflow_id,
+        revision_id: record.revision_id,
+        spec: record.spec,
+        next_run_at: record.next_run_at,
+        last_run_at: typeof record.last_run_at === "number" ? record.last_run_at : null,
+        enabled: record.enabled === 0 ? 0 : 1,
+      });
+      return;
+    }
+    if (isScheduleDeleteRecord(record)) {
+      this.schedules.delete(record.workflow_id);
+      return;
     }
   }
 
@@ -164,7 +302,7 @@ export class JsonlStore implements Store {
     this.apply(record);
   }
 
-  async createWorkflow(name: string): Promise<WorkflowRecord> {
+  async createWorkflow(name: string, userId: string | null): Promise<WorkflowRecord> {
     if (name.trim() === "") throw new ValidationError("workflow name must not be empty");
     await this.sync();
     const record: WorkflowJsonlRecord = {
@@ -172,9 +310,15 @@ export class JsonlStore implements Store {
       id: newId(),
       name,
       created_at: new Date().toISOString(),
+      user_id: userId,
     };
     await this.append(record);
-    return { id: record.id, name: record.name, created_at: record.created_at };
+    return {
+      id: record.id,
+      name: record.name,
+      created_at: record.created_at,
+      user_id: record.user_id,
+    };
   }
 
   async getWorkflow(id: string): Promise<WorkflowRecord | null> {
@@ -182,9 +326,11 @@ export class JsonlStore implements Store {
     return this.workflows.get(id) ?? null;
   }
 
-  async listWorkflows(): Promise<WorkflowRecord[]> {
+  async listWorkflows(userId: string): Promise<WorkflowRecord[]> {
     await this.sync();
-    return [...this.workflows.values()].sort((a, b) => compareDesc(a.created_at, b.created_at));
+    return [...this.workflows.values()]
+      .filter((workflow) => workflow.user_id === userId || workflow.user_id === null)
+      .sort((a, b) => compareDesc(a.created_at, b.created_at));
   }
 
   async revisionCounts(): Promise<Record<string, number>> {
@@ -194,6 +340,18 @@ export class JsonlStore implements Store {
       counts[revision.workflow_id] = (counts[revision.workflow_id] ?? 0) + 1;
     }
     return counts;
+  }
+
+  async latestRevisions(): Promise<Record<string, RevisionRecord>> {
+    await this.sync();
+    const latest: Record<string, RevisionRecord> = {};
+    for (const revision of this.revisions.values()) {
+      const current = latest[revision.workflow_id];
+      if (current === undefined || revision.rev > current.rev) {
+        latest[revision.workflow_id] = revision;
+      }
+    }
+    return latest;
   }
 
   async createRevision(
@@ -302,5 +460,191 @@ export class JsonlStore implements Store {
   async getRun(id: string): Promise<RunRecord | null> {
     await this.sync();
     return this.runs.get(id) ?? null;
+  }
+
+  // --- auth ---
+
+  async createUser(email: string, passwordHash: string, role: "owner" | "member"): Promise<UserRecord> {
+    await this.sync();
+    const normalized = email.trim().toLowerCase();
+    const taken = [...this.users.values()].some((user) => user.email === normalized);
+    if (taken) {
+      throw new ConflictError("email is already registered");
+    }
+    const record: UserJsonlRecord = {
+      kind: "user",
+      id: newId(),
+      email: normalized,
+      password_hash: passwordHash,
+      role,
+      created_at: Date.now(),
+    };
+    await this.append(record);
+    return {
+      id: record.id,
+      email: record.email,
+      password_hash: record.password_hash,
+      role: record.role,
+      created_at: record.created_at,
+    };
+  }
+
+  async getUserByEmail(email: string): Promise<UserRecord | null> {
+    await this.sync();
+    const normalized = email.trim().toLowerCase();
+    for (const user of this.users.values()) {
+      if (user.email === normalized) return user;
+    }
+    return null;
+  }
+
+  async getUser(id: string): Promise<UserRecord | null> {
+    await this.sync();
+    return this.users.get(id) ?? null;
+  }
+
+  async countUsers(): Promise<number> {
+    await this.sync();
+    return this.users.size;
+  }
+
+  async createSession(userId: string, tokenHash: string, expiresAtMs: number): Promise<SessionRecord> {
+    await this.sync();
+    const record: SessionJsonlRecord = {
+      kind: "session",
+      id: newId(),
+      user_id: userId,
+      token_hash: tokenHash,
+      expires_at: expiresAtMs,
+      created_at: Date.now(),
+    };
+    await this.append(record);
+    return {
+      id: record.id,
+      user_id: record.user_id,
+      token_hash: record.token_hash,
+      expires_at: record.expires_at,
+      created_at: record.created_at,
+    };
+  }
+
+  async getSessionByTokenHash(tokenHash: string): Promise<SessionRecord | null> {
+    await this.sync();
+    for (const session of this.sessions.values()) {
+      if (session.token_hash === tokenHash) return session;
+    }
+    return null;
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.sync();
+    await this.append({ kind: "session_delete", id: sessionId });
+  }
+
+  async deleteExpiredSessions(userId: string, nowMs: number): Promise<void> {
+    await this.sync();
+    const expired = [...this.sessions.values()].filter(
+      (session) => session.user_id === userId && session.expires_at <= nowMs
+    );
+    for (const session of expired) {
+      await this.append({ kind: "session_delete", id: session.id });
+    }
+  }
+
+  // --- schedules ---
+
+  async upsertSchedule(record: ScheduleRecord): Promise<void> {
+    await this.sync();
+    await this.append({
+      kind: "schedule",
+      id: record.id,
+      workflow_id: record.workflow_id,
+      revision_id: record.revision_id,
+      spec: record.spec,
+      next_run_at: record.next_run_at,
+      last_run_at: record.last_run_at,
+      enabled: record.enabled,
+    });
+  }
+
+  async clearSchedule(workflowId: string): Promise<void> {
+    await this.sync();
+    const existing = this.schedules.get(workflowId);
+    if (existing === undefined) return; // Nothing to clear; avoid tombstone spam.
+    await this.append({ kind: "schedule_delete", workflow_id: workflowId });
+  }
+
+  async listSchedules(): Promise<ScheduleRecord[]> {
+    await this.sync();
+    return [...this.schedules.values()];
+  }
+
+  async getScheduleByWorkflowId(workflowId: string): Promise<ScheduleRecord | null> {
+    await this.sync();
+    return this.schedules.get(workflowId) ?? null;
+  }
+
+  async listDueSchedules(nowMs: number, limit: number): Promise<ScheduleRecord[]> {
+    const schedules = await this.listSchedules();
+    return schedules
+      .filter((schedule) => schedule.enabled === 1 && schedule.next_run_at <= nowMs)
+      .sort((a, b) => a.next_run_at - b.next_run_at)
+      .slice(0, Math.max(0, limit));
+  }
+
+  /**
+   * Atomic claim under the in-process lock: re-reads the file, re-checks
+   * due-ness (so a claim that raced with another caller in this process
+   * fails cleanly), then appends the updated schedule record.
+   */
+  async claimDueSchedule(
+    scheduleId: string,
+    nowMs: number,
+    nextRunAtMs: number
+  ): Promise<ScheduleRecord | null> {
+    const run = this.claimLock.then(async () => {
+      await this.sync();
+      const existing = [...this.schedules.values()].find((schedule) => schedule.id === scheduleId);
+      if (
+        existing === undefined ||
+        existing.enabled !== 1 ||
+        existing.next_run_at > nowMs
+      ) {
+        return null;
+      }
+      const record: ScheduleJsonlRecord = {
+        kind: "schedule",
+        id: existing.id,
+        workflow_id: existing.workflow_id,
+        revision_id: existing.revision_id,
+        spec: existing.spec,
+        next_run_at: nextRunAtMs,
+        last_run_at: nowMs,
+        enabled: existing.enabled,
+      };
+      await this.append(record);
+      return this.schedules.get(existing.workflow_id) ?? null;
+    });
+    this.claimLock = run.catch(() => undefined);
+    return run;
+  }
+
+  async updateSchedule(
+    scheduleId: string,
+    patch: { next_run_at?: number; enabled?: number }
+  ): Promise<void> {
+    await this.sync();
+    const existing = [...this.schedules.values()].find((schedule) => schedule.id === scheduleId);
+    if (existing === undefined) return;
+    await this.append({
+      kind: "schedule",
+      id: existing.id,
+      workflow_id: existing.workflow_id,
+      revision_id: existing.revision_id,
+      spec: existing.spec,
+      next_run_at: patch.next_run_at ?? existing.next_run_at,
+      last_run_at: existing.last_run_at,
+      enabled: patch.enabled ?? existing.enabled,
+    });
   }
 }

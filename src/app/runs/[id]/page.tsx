@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getStore } from "@/lib/storage";
+import { requireUserPage } from "@/lib/session-server";
 
 export const dynamic = "force-dynamic";
 
@@ -10,11 +11,15 @@ interface PageProps {
 
 export default async function RunDetailPage({ params }: PageProps) {
   const { id } = await params;
+  const user = await requireUserPage(`/runs/${id}`);
   const store = getStore();
   await store.init();
 
   const run = await store.getRun(id);
   if (run === null) notFound();
+  // Visibility follows the run's workflow: own or legacy/unowned only.
+  const workflow = await store.getWorkflow(run.workflow_id);
+  if (workflow === null || (workflow.user_id !== null && workflow.user_id !== user.userId)) notFound();
 
   return (
     <article>

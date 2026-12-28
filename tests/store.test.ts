@@ -30,7 +30,7 @@ describe("JsonlStore", () => {
   it("creates workflows, appends revisions with incrementing rev numbers", async () => {
     const store = new JsonlStore(path.join(scratchDir(), "store.jsonl"));
     await store.init();
-    const workflow = await store.createWorkflow("first");
+    const workflow = await store.createWorkflow("first", null);
     const rev1 = await store.createRevision(workflow.id, simpleDefinition, "initial");
     const rev2 = await store.createRevision(workflow.id, webhookDefinition, null);
     expect(rev1.rev).toBe(1);
@@ -46,7 +46,7 @@ describe("JsonlStore", () => {
     const filePath = path.join(scratchDir(), "store.jsonl");
     const store1 = new JsonlStore(filePath);
     await store1.init();
-    const workflow = await store1.createWorkflow("persist me");
+    const workflow = await store1.createWorkflow("persist me", null);
     const revision = await store1.createRevision(workflow.id, simpleDefinition, null);
     const run = await store1.createRun(workflow.id, revision.id, { name: "shayan" });
     expect(run.status).toBe("queued");
@@ -81,7 +81,7 @@ describe("JsonlStore", () => {
   it("lists runs newest first and filters by pinned revision", async () => {
     const store = new JsonlStore(path.join(scratchDir(), "store.jsonl"));
     await store.init();
-    const workflow = await store.createWorkflow("runs");
+    const workflow = await store.createWorkflow("runs", null);
     const revA = await store.createRevision(workflow.id, simpleDefinition, "a");
     const revB = await store.createRevision(workflow.id, simpleDefinition, "b");
     const runA = await store.createRun(workflow.id, revA.id, {});
@@ -110,7 +110,7 @@ describe("JsonlStore", () => {
   it("returns null for unknown records and exposes revision counts", async () => {
     const store = new JsonlStore(path.join(scratchDir(), "store.jsonl"));
     await store.init();
-    const workflow = await store.createWorkflow("counts");
+    const workflow = await store.createWorkflow("counts", null);
     await store.createRevision(workflow.id, simpleDefinition, null);
     await store.createRevision(workflow.id, simpleDefinition, null);
     const counts = await store.revisionCounts();
@@ -137,13 +137,13 @@ describe("migration SQL against real SQLite (node:sqlite)", () => {
     return db;
   }
 
-  it("creates the three tables with exactly the specified columns", () => {
+  it("creates the six tables with exactly the specified columns", () => {
     const db = freshDb();
     const columns = (table: string): string[] =>
       (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(
         (row) => row.name
       );
-    expect(columns("workflows")).toEqual(["id", "name", "created_at"]);
+    expect(columns("workflows")).toEqual(["id", "name", "created_at", "user_id"]);
     expect(columns("revisions")).toEqual(["id", "workflow_id", "rev", "definition", "note", "created_at"]);
     expect(columns("runs")).toEqual([
       "id",
@@ -155,6 +155,17 @@ describe("migration SQL against real SQLite (node:sqlite)", () => {
       "error",
       "started_at",
       "finished_at",
+    ]);
+    expect(columns("users")).toEqual(["id", "email", "password_hash", "role", "created_at"]);
+    expect(columns("sessions")).toEqual(["id", "user_id", "token_hash", "expires_at", "created_at"]);
+    expect(columns("schedules")).toEqual([
+      "id",
+      "workflow_id",
+      "revision_id",
+      "spec",
+      "next_run_at",
+      "last_run_at",
+      "enabled",
     ]);
   });
 

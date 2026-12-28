@@ -3,6 +3,8 @@ import { getStore } from "@/lib/storage";
 import { handleRoute, immutableResponse, jsonResponse } from "@/lib/http";
 import { NotFoundError, ValidationError } from "@/lib/errors";
 import { parseCreateRevisionBody } from "@/lib/validate";
+import { assertWorkflowVisible, requireSessionUser } from "@/lib/session";
+import { syncSchedule } from "@/lib/scheduler";
 
 export const dynamic = "force-dynamic";
 
@@ -12,8 +14,9 @@ interface RouteContext {
   params: Promise<{ id: string }>;
 }
 
-export async function GET(_request: Request, context: RouteContext): Promise<Response> {
+export async function GET(request: Request, context: RouteContext): Promise<Response> {
   return handleRoute(async () => {
+    const user = await requireSessionUser(request);
     const { id } = await context.params;
     const store = getStore();
     await store.init();
@@ -21,6 +24,7 @@ export async function GET(_request: Request, context: RouteContext): Promise<Res
     if (workflow === null) {
       throw new NotFoundError(`workflow ${id} not found`);
     }
+    assertWorkflowVisible(user, workflow);
     const revisions = await store.listRevisions(id);
     return jsonResponse({ revisions });
   });
@@ -29,10 +33,13 @@ export async function GET(_request: Request, context: RouteContext): Promise<Res
 /**
  * Deploy a new revision. Two body shapes are accepted:
  * - JSON (API clients): {definition, note?}
- * - form-encoded (the read-only UI deploy form): redirect back to the page.
+ * - form-encoded (the UI deploy form): redirect back to the page.
+ * Deploying also replaces the workflow's schedule row from the new
+ * definition (schedule rows are engine-internal state, not revisions).
  */
 export async function POST(request: Request, context: RouteContext): Promise<Response> {
   return handleRoute(async () => {
+    const user = await requireSessionUser(request);
     const { id } = await context.params;
     const store = getStore();
     await store.init();
@@ -40,6 +47,7 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     if (workflow === null) {
       throw new NotFoundError(`workflow ${id} not found`);
     }
+    assertWorkflowVisible(user, workflow);
 
     const contentType = request.headers.get("content-type") ?? "";
     const isForm =
@@ -58,6 +66,7 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
       const note = typeof noteValue === "string" && noteValue.trim() !== "" ? noteValue.trim() : null;
       const parsed = parseCreateRevisionBody({ definition: definitionRaw, note });
       const revision = await store.createRevision(id, parsed.definition, parsed.note);
+      await syncSchedule(store, id, revision.id, revision.definition);
       const redirectUrl = new URL(
         `/workflows/${id}?deployed=${revision.rev}`,
         new URL(request.url).origin
@@ -73,6 +82,7 @@ export async function POST(request: Request, context: RouteContext): Promise<Res
     }
     const parsed = parseCreateRevisionBody(body);
     const revision = await store.createRevision(id, parsed.definition, parsed.note);
+    await syncSchedule(store, id, revision.id, revision.definition);
     return jsonResponse({ revision }, { status: 201 });
   });
 }

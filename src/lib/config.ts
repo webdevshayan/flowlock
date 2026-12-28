@@ -40,6 +40,32 @@ export function devStorePath(): string {
 }
 
 /**
+ * Registration mode. FLOWLOCK_REGISTRATION=closed disables POST
+ * /api/auth/register (409); anything else (or unset) is open. Operators who
+ * want an owner-only instance set it to closed after creating the first
+ * account — the first registered user always becomes the owner.
+ */
+export function registrationOpen(): boolean {
+  const raw = process.env.FLOWLOCK_REGISTRATION;
+  if (raw === undefined || raw.trim() === "") return true;
+  return raw.trim().toLowerCase() !== "closed";
+}
+
+/** Shared secret required as `Authorization: Bearer <secret>` on POST /api/scheduler/tick. */
+export function schedulerSecret(): string | undefined {
+  const raw = process.env.FLOWLOCK_SCHEDULER_SECRET;
+  return raw !== undefined && raw.trim() !== "" ? raw.trim() : undefined;
+}
+
+/** Sign-in rate limit per client IP (in-memory, best-effort in serverless). */
+export function signInRateLimit(): { limit: number; windowMs: number } {
+  return {
+    limit: readIntEnv("FLOWLOCK_SIGNIN_RATE_LIMIT", 10),
+    windowMs: readIntEnv("FLOWLOCK_SIGNIN_RATE_WINDOW_MS", 5 * 60_000),
+  };
+}
+
+/**
  * Turso is only used when BOTH the database URL and the auth token are set.
  * Otherwise the JSONL dev fallback is active and the UI shows a banner.
  */

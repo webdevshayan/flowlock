@@ -9,20 +9,24 @@ import {
   BODYLESS_METHODS,
   MAX_CONDITION_DEPTH,
   MAX_DEFINITION_CHARS,
+  MAX_EVERY_MINUTES,
   MAX_HEADERS,
   MAX_HEADER_VALUE_CHARS,
   MAX_HTTP_BODY_CHARS,
   MAX_INPUT_CHARS,
   MAX_NODES,
   MAX_TIMEOUT_MS,
+  MIN_EVERY_MINUTES,
   NODE_ID_PATTERN,
   REF_PATTERN,
   type ConditionNode,
   type Definition,
   type Node,
   type Operand,
+  type ScheduleSpec,
 } from "./schema";
 import { ValidationError } from "./errors";
+import { parseCronExpression } from "./cron";
 import { safeStringify } from "./stringify";
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -46,6 +50,42 @@ function validateNodeId(id: unknown, seen: Set<string>): string {
   if (seen.has(idStr)) fail(`duplicate node.id: ${idStr}`);
   seen.add(idStr);
   return idStr;
+}
+
+/**
+ * Strict schedule-spec validation: exactly one of `every` (integer minutes,
+ * 1..525600) or `cron` (5-field, minute granularity, UTC). Every failure
+ * names the offending field and the accepted range.
+ */
+export function validateScheduleSpec(value: unknown): ScheduleSpec {
+  if (!isRecord(value)) fail("schedule trigger requires spec: {every} or {cron}");
+  const hasEvery = value["every"] !== undefined;
+  const hasCron = value["cron"] !== undefined;
+  if (hasEvery && hasCron) {
+    fail("schedule trigger spec must have exactly one of `every` or `cron`, not both");
+  }
+  if (!hasEvery && !hasCron) {
+    fail("schedule trigger spec must have exactly one of `every` or `cron`");
+  }
+  const spec: ScheduleSpec = {};
+  if (hasEvery) {
+    const every = value["every"];
+    if (typeof every !== "number" || !Number.isInteger(every)) {
+      fail("schedule spec.every must be an integer number of minutes");
+    }
+    if (every < MIN_EVERY_MINUTES || every > MAX_EVERY_MINUTES) {
+      fail(`schedule spec.every must be between ${MIN_EVERY_MINUTES} and ${MAX_EVERY_MINUTES} minutes, got ${every}`);
+    }
+    spec.every = every;
+  }
+  if (hasCron) {
+    const cron = value["cron"];
+    if (typeof cron !== "string") fail("schedule spec.cron must be a string");
+    // parseCronExpression throws a specific ValidationError.
+    parseCronExpression(cron);
+    spec.cron = cron;
+  }
+  return spec;
 }
 
 function validateOperand(value: unknown, field: string): Operand {
@@ -73,10 +113,18 @@ function validateNode(value: unknown, seenIds: Set<string>, depth: number): Node
 
   if (type === "trigger") {
     const trigger = value["trigger"];
-    if (trigger !== "webhook" && trigger !== "manual") {
-      fail('trigger node requires trigger: "webhook" | "manual"');
+    if (trigger !== "webhook" && trigger !== "manual" && trigger !== "schedule") {
+      fail('trigger node requires trigger: "webhook" | "manual" | "schedule"');
     }
     const node: Node = { type: "trigger", trigger };
+    if (trigger === "schedule") {
+      if (value["spec"] === undefined) {
+        fail("schedule trigger requires a spec: {every} or {cron}");
+      }
+      node.spec = validateScheduleSpec(value["spec"]);
+    } else if (value["spec"] !== undefined) {
+      fail(`trigger ${JSON.stringify(trigger)} does not take a spec (schedule triggers only)`);
+    }
     if (value["id"] !== undefined) node.id = validateNodeId(value["id"], seenIds);
     return node;
   }
@@ -204,6 +252,27 @@ export function parseDefinition(value: unknown): Definition {
   return { nodes };
 }
 
+/**
+ * Convert the interactive builder's wire shape
+ * `{trigger: TriggerNode, steps: Node[]}` into the canonical `{nodes: [...]}`.
+ * The trigger becomes the first node; steps follow in order. Validation still
+ * runs through parseDefinition, so the builder cannot deploy anything the
+ * JSON path cannot.
+ */
+export function normalizeBuilderDefinition(value: unknown): Definition {
+  if (!isRecord(value)) fail("definition must be a JSON object");
+  if (value["nodes"] !== undefined) {
+    // Canonical shape — validate as usual.
+    return parseDefinition(value);
+  }
+  if (value["trigger"] === undefined && value["steps"] === undefined) {
+    fail("definition must have either a nodes array, or trigger + steps (builder form)");
+  }
+  const steps = value["steps"] ?? [];
+  if (!Array.isArray(steps)) fail("definition.steps must be an array of steps");
+  return parseDefinition({ nodes: [value["trigger"], ...steps] });
+}
+
 export interface CreateWorkflowBody {
   name: string;
   definition: Definition | null;
@@ -217,7 +286,8 @@ export function parseCreateWorkflowBody(value: unknown): CreateWorkflowBody {
   if (name.length > 200) fail("name must be at most 200 chars");
   let definition: Definition | null = null;
   if (value["definition"] !== undefined && value["definition"] !== null) {
-    definition = parseDefinition(value["definition"]);
+    // Accepts both {nodes: [...]} and the builder shape {trigger, steps}.
+    definition = normalizeBuilderDefinition(value["definition"]);
   }
   let note: string | null = null;
   if (typeof value["note"] === "string") {

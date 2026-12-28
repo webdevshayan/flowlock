@@ -5,7 +5,9 @@ import { GET as listRevisions, POST as createRevision, PATCH as patchRevisions, 
 import { GET as listRuns, POST as createRun, PATCH as patchWorkflowRuns, PUT as putWorkflowRuns, DELETE as deleteWorkflowRuns } from "@/app/api/workflows/[id]/runs/route";
 import { GET as getRun, PATCH as patchRun, PUT as putRun, DELETE as deleteRun, POST as postRun } from "@/app/api/runs/[id]/route";
 import { POST as postHook, GET as getHook, PATCH as patchHook, PUT as putHook, DELETE as deleteHook } from "@/app/api/hooks/[workflowId]/route";
+import { POST as registerHandler } from "@/app/api/auth/register/route";
 import { resetStores } from "@/lib/storage";
+import { resetRateLimits } from "@/lib/rate-limit";
 import { TEST_SCRATCH_DIR } from "./setup";
 import { mkdtempSync } from "node:fs";
 import path from "node:path";
@@ -15,11 +17,23 @@ import type { Definition } from "@/lib/schema";
 
 const BASE = "http://localhost:3000";
 
-function jsonRequest(method: string, url: string, body?: unknown): Request {
+function jsonRequest(method: string, url: string, body?: unknown, cookie?: string): Request {
   return new Request(url, {
     method,
-    headers: { "content-type": "application/json" },
+    headers: cookie !== undefined ? { "content-type": "application/json", cookie } : { "content-type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+function formRequest(url: string, fields: Record<string, string>, cookie?: string): Request {
+  const form = new URLSearchParams(fields);
+  return new Request(url, {
+    method: "POST",
+    headers:
+      cookie !== undefined
+        ? { "content-type": "application/x-www-form-urlencoded", cookie }
+        : { "content-type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
   });
 }
 
@@ -41,32 +55,58 @@ const webhookDefinition: Definition = {
   ],
 };
 
-async function createWorkflowViaApi(name: string, definition?: Definition): Promise<{ id: string; revisionId: string | null }> {
-  const response = await createWorkflow(jsonRequest("POST", `${BASE}/api/workflows`, definition !== undefined ? { name, definition } : { name }));
+// Since auth landed, workflow/run endpoints need a session. Every test runs
+// against a fresh store, so beforeEach registers a fresh default user (the
+// first user is always "owner") and stores its session cookie.
+const OWNER = { email: "owner@test.dev", password: "owner-password-1" };
+let ownerCookie = "";
+
+function cookieFrom(response: Response): string {
+  return (response.headers.get("set-cookie") ?? "").split(";")[0] ?? "";
+}
+
+async function registerDefaultUser(): Promise<void> {
+  const response = await registerHandler(jsonRequest("POST", `${BASE}/api/auth/register`, OWNER));
+  expect(response.status).toBe(201);
+  ownerCookie = cookieFrom(response);
+  expect(ownerCookie).toMatch(/^flowlock_session=/);
+}
+
+async function createWorkflowViaApi(
+  name: string,
+  definition?: Definition,
+  cookie: string = ownerCookie
+): Promise<{ id: string; revisionId: string | null }> {
+  const response = await createWorkflow(
+    jsonRequest("POST", `${BASE}/api/workflows`, definition !== undefined ? { name, definition } : { name }, cookie)
+  );
   expect(response.status).toBe(201);
   const body = (await response.json()) as { workflow: { id: string }; revision: { id: string } | null };
   return { id: body.workflow.id, revisionId: body.revision?.id ?? null };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   // Fresh store per test: point DEV_STORE_PATH at a brand-new temp file.
   const dir = mkdtempSync(path.join(tmpdir(), "flowlock-api-"));
   process.env["DEV_STORE_PATH"] = path.join(dir, "store.jsonl");
   resetStores();
+  resetRateLimits();
+  await registerDefaultUser();
 });
 
 describe("POST /api/workflows", () => {
   it("creates a workflow with an initial revision (rev 1)", async () => {
     const response = await createWorkflow(
-      jsonRequest("POST", `${BASE}/api/workflows`, { name: "echo", definition: manualDefinition, note: "first" })
+      jsonRequest("POST", `${BASE}/api/workflows`, { name: "echo", definition: manualDefinition, note: "first" }, ownerCookie)
     );
     expect(response.status).toBe(201);
     const body = (await response.json()) as {
-      workflow: { id: string; name: string; created_at: string };
+      workflow: { id: string; name: string; created_at: string; user_id: string | null };
       revision: { rev: number; definition: Definition; note: string | null } | null;
     };
     expect(body.workflow.name).toBe("echo");
     expect(body.workflow.created_at).toBeTruthy();
+    expect(body.workflow.user_id).toBeTruthy();
     expect(body.revision?.rev).toBe(1);
     expect(body.revision?.definition).toEqual(manualDefinition);
     expect(body.revision?.note).toBe("first");
@@ -74,7 +114,7 @@ describe("POST /api/workflows", () => {
 
   it("allows a workflow with no definition (zero revisions until deployed)", async () => {
     const { id } = await createWorkflowViaApi("empty");
-    const detail = await getWorkflow(new Request(`${BASE}/api/workflows/${id}`), routeCtx({ id }));
+    const detail = await getWorkflow(jsonRequest("GET", `${BASE}/api/workflows/${id}`, undefined, ownerCookie), routeCtx({ id }));
     expect(detail.status).toBe(200);
     const body = (await detail.json()) as { workflow: { id: string }; revisions: unknown[] };
     expect(body.revisions).toEqual([]);
@@ -92,7 +132,7 @@ describe("POST /api/workflows", () => {
       { name: "ok", definition: { nodes: [{ type: "trigger", trigger: "manual" }, { type: "http.request", url: "ftp://x/" }] } },
     ];
     for (const body of invalidBodies) {
-      const response = await createWorkflow(jsonRequest("POST", `${BASE}/api/workflows`, body));
+      const response = await createWorkflow(jsonRequest("POST", `${BASE}/api/workflows`, body, ownerCookie));
       expect(response.status).toBe(400);
       const errorBody = (await response.json()) as { error: string };
       expect(errorBody.error).toBeTruthy();
@@ -109,7 +149,7 @@ describe("POST /api/workflows", () => {
         ],
       },
     };
-    const response = await createWorkflow(jsonRequest("POST", `${BASE}/api/workflows`, dupe));
+    const response = await createWorkflow(jsonRequest("POST", `${BASE}/api/workflows`, dupe, ownerCookie));
     expect(response.status).toBe(400);
     const notFirst = {
       name: "not-first",
@@ -120,59 +160,122 @@ describe("POST /api/workflows", () => {
         ],
       },
     };
-    const response2 = await createWorkflow(jsonRequest("POST", `${BASE}/api/workflows`, notFirst));
+    const response2 = await createWorkflow(jsonRequest("POST", `${BASE}/api/workflows`, notFirst, ownerCookie));
     expect(response2.status).toBe(400);
   });
 
   it("rejects non-JSON bodies", async () => {
     const response = await createWorkflow(
-      new Request(`${BASE}/api/workflows`, { method: "POST", headers: { "content-type": "application/json" }, body: "{not json" })
+      new Request(`${BASE}/api/workflows`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: ownerCookie },
+        body: "{not json",
+      })
     );
     expect(response.status).toBe(400);
+  });
+
+  it("accepts the builder wire shape {trigger, steps} alongside the nodes shape", async () => {
+    const response = await createWorkflow(
+      jsonRequest("POST", `${BASE}/api/workflows`, {
+        name: "built",
+        definition: {
+          trigger: { type: "trigger", trigger: "schedule", spec: { every: 15 } },
+          steps: [{ type: "transform", template: "tick {{input.scheduled_at}}" }],
+        },
+      }, ownerCookie)
+    );
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { revision: { definition: Definition } | null };
+    expect(body.revision?.definition.nodes[0]).toEqual({
+      type: "trigger",
+      trigger: "schedule",
+      spec: { every: 15 },
+    });
+    expect(body.revision?.definition.nodes).toHaveLength(2);
+
+    const badSpec = await createWorkflow(
+      jsonRequest("POST", `${BASE}/api/workflows`, {
+        name: "built-bad",
+        definition: {
+          trigger: { type: "trigger", trigger: "schedule", spec: { every: 0 } },
+          steps: [],
+        },
+      }, ownerCookie)
+    );
+    expect(badSpec.status).toBe(400);
   });
 });
 
 describe("GET /api/workflows + GET /api/workflows/{id}", () => {
   it("lists workflows with revision counts and fetches detail with revisions", async () => {
     const { id } = await createWorkflowViaApi("listed", manualDefinition);
-    const listResponse = await listWorkflows();
+    const listResponse = await listWorkflows(jsonRequest("GET", `${BASE}/api/workflows`, undefined, ownerCookie));
     expect(listResponse.status).toBe(200);
     const list = (await listResponse.json()) as { workflows: Array<{ id: string; revision_count: number }> };
     const entry = list.workflows.find((w) => w.id === id);
     expect(entry?.revision_count).toBe(1);
 
-    await createRevision(jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: webhookDefinition, note: "v2" }), routeCtx({ id }));
-    const detailResponse = await getWorkflow(new Request(`${BASE}/api/workflows/${id}`), routeCtx({ id }));
+    await createRevision(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: webhookDefinition, note: "v2" }, ownerCookie),
+      routeCtx({ id })
+    );
+    const detailResponse = await getWorkflow(jsonRequest("GET", `${BASE}/api/workflows/${id}`, undefined, ownerCookie), routeCtx({ id }));
     expect(detailResponse.status).toBe(200);
     const detail = (await detailResponse.json()) as { workflow: { id: string }; revisions: Array<{ rev: number }> };
     expect(detail.revisions.map((r) => r.rev)).toEqual([1, 2]);
   });
 
   it("404s for unknown workflow", async () => {
-    const response = await getWorkflow(new Request(`${BASE}/api/workflows/missing-id`), routeCtx({ id: "missing-id" }));
+    const response = await getWorkflow(
+      jsonRequest("GET", `${BASE}/api/workflows/missing-id`, undefined, ownerCookie),
+      routeCtx({ id: "missing-id" })
+    );
     expect(response.status).toBe(404);
     const body = (await response.json()) as { error: string };
     expect(body.error).toMatch(/not found/);
+  });
+
+  it("401s without a session cookie", async () => {
+    const listResponse = await listWorkflows(jsonRequest("GET", `${BASE}/api/workflows`));
+    expect(listResponse.status).toBe(401);
+    const listBody = (await listResponse.json()) as { error: string };
+    expect(listBody.error).toBe("sign in required");
+
+    const createResponse = await createWorkflow(
+      jsonRequest("POST", `${BASE}/api/workflows`, { name: "anon", definition: manualDefinition })
+    );
+    expect(createResponse.status).toBe(401);
+
+    const { id } = await createWorkflowViaApi("needs-cookie", manualDefinition);
+    const detailResponse = await getWorkflow(new Request(`${BASE}/api/workflows/${id}`), routeCtx({ id }));
+    expect(detailResponse.status).toBe(401);
   });
 });
 
 describe("POST /api/workflows/{id}/revisions (append-only)", () => {
   it("appends revisions with incrementing rev numbers", async () => {
     const { id } = await createWorkflowViaApi("append", manualDefinition);
-    const r1 = await createRevision(jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: webhookDefinition, note: "v2" }), routeCtx({ id }));
+    const r1 = await createRevision(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: webhookDefinition, note: "v2" }, ownerCookie),
+      routeCtx({ id })
+    );
     expect(r1.status).toBe(201);
     const body1 = (await r1.json()) as { revision: { rev: number; note: string | null } };
     expect(body1.revision.rev).toBe(2);
     expect(body1.revision.note).toBe("v2");
 
-    const r2 = await createRevision(jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: manualDefinition }), routeCtx({ id }));
+    const r2 = await createRevision(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: manualDefinition }, ownerCookie),
+      routeCtx({ id })
+    );
     const body2 = (await r2.json()) as { revision: { rev: number; note: string | null } };
     expect(body2.revision.rev).toBe(3);
     expect(body2.revision.note).toBeNull();
 
     // Definition validation still applies on revision deploy.
     const bad = await createRevision(
-      jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: { nodes: [{ type: "bogus" }] } }),
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: { nodes: [{ type: "bogus" }] } }, ownerCookie),
       routeCtx({ id })
     );
     expect(bad.status).toBe(400);
@@ -180,7 +283,7 @@ describe("POST /api/workflows/{id}/revisions (append-only)", () => {
 
   it("404s revisions for unknown workflow", async () => {
     const response = await createRevision(
-      jsonRequest("POST", `${BASE}/api/workflows/nope/revisions`, { definition: manualDefinition }),
+      jsonRequest("POST", `${BASE}/api/workflows/nope/revisions`, { definition: manualDefinition }, ownerCookie),
       routeCtx({ id: "nope" })
     );
     expect(response.status).toBe(404);
@@ -188,35 +291,25 @@ describe("POST /api/workflows/{id}/revisions (append-only)", () => {
 
   it("accepts the UI form encoding and redirects back (303)", async () => {
     const { id } = await createWorkflowViaApi("formflow", manualDefinition);
-    const form = new URLSearchParams();
-    form.set("definition", JSON.stringify(webhookDefinition));
-    form.set("note", "from the form");
     const response = await createRevision(
-      new Request(`${BASE}/api/workflows/${id}/revisions`, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: form.toString(),
-      }),
+      formRequest(`${BASE}/api/workflows/${id}/revisions`, {
+        definition: JSON.stringify(webhookDefinition),
+        note: "from the form",
+      }, ownerCookie),
       routeCtx({ id })
     );
     expect(response.status).toBe(303);
     const location = response.headers.get("location") ?? "";
     expect(location).toContain(`/workflows/${id}?deployed=2`);
-    const detail = await getWorkflow(new Request(`${BASE}/api/workflows/${id}`), routeCtx({ id }));
+    const detail = await getWorkflow(jsonRequest("GET", `${BASE}/api/workflows/${id}`, undefined, ownerCookie), routeCtx({ id }));
     const body = (await detail.json()) as { revisions: Array<{ rev: number; note: string | null }> };
     expect(body.revisions[1]?.note).toBe("from the form");
   });
 
   it("shows validation errors via redirect for form posts", async () => {
     const { id } = await createWorkflowViaApi("badform", manualDefinition);
-    const form = new URLSearchParams();
-    form.set("definition", "this is not json");
     const response = await createRevision(
-      new Request(`${BASE}/api/workflows/${id}/revisions`, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: form.toString(),
-      }),
+      formRequest(`${BASE}/api/workflows/${id}/revisions`, { definition: "this is not json" }, ownerCookie),
       routeCtx({ id })
     );
     // Validation errors propagate as 400 JSON even in the form flow.
@@ -227,10 +320,16 @@ describe("POST /api/workflows/{id}/revisions (append-only)", () => {
 describe("POST /api/workflows/{id}/runs (execution + revision pinning)", () => {
   it("executes the latest revision by default", async () => {
     const { id } = await createWorkflowViaApi("runner", manualDefinition);
-    const rev2Response = await createRevision(jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: webhookDefinition, note: "v2" }), routeCtx({ id }));
+    const rev2Response = await createRevision(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: webhookDefinition, note: "v2" }, ownerCookie),
+      routeCtx({ id })
+    );
     const rev2 = ((await rev2Response.json()) as { revision: { id: string } }).revision;
 
-    const response = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: { event: "push" } }), routeCtx({ id }));
+    const response = await createRun(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: { event: "push" } }, ownerCookie),
+      routeCtx({ id })
+    );
     expect(response.status).toBe(201);
     const body = (await response.json()) as {
       run: {
@@ -257,10 +356,13 @@ describe("POST /api/workflows/{id}/runs (execution + revision pinning)", () => {
 
   it("pins an older revision via revision_id", async () => {
     const { id, revisionId: rev1 } = await createWorkflowViaApi("pinned", manualDefinition);
-    await createRevision(jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: webhookDefinition }), routeCtx({ id }));
+    await createRevision(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: webhookDefinition }, ownerCookie),
+      routeCtx({ id })
+    );
 
     const response = await createRun(
-      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: { name: "x" }, revision_id: rev1 }),
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: { name: "x" }, revision_id: rev1 }, ownerCookie),
       routeCtx({ id })
     );
     expect(response.status).toBe(201);
@@ -274,12 +376,12 @@ describe("POST /api/workflows/{id}/runs (execution + revision pinning)", () => {
     const { id } = await createWorkflowViaApi("owner", manualDefinition);
     const other = await createWorkflowViaApi("other", manualDefinition);
     const response = await createRun(
-      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { revision_id: other.revisionId }),
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { revision_id: other.revisionId }, ownerCookie),
       routeCtx({ id })
     );
     expect(response.status).toBe(400);
     const response2 = await createRun(
-      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { revision_id: "made-up" }),
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { revision_id: "made-up" }, ownerCookie),
       routeCtx({ id })
     );
     expect(response2.status).toBe(400);
@@ -287,12 +389,18 @@ describe("POST /api/workflows/{id}/runs (execution + revision pinning)", () => {
 
   it("409s runs on a workflow without revisions", async () => {
     const { id } = await createWorkflowViaApi("no-revs");
-    const response = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {} }), routeCtx({ id }));
+    const response = await createRun(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {} }, ownerCookie),
+      routeCtx({ id })
+    );
     expect(response.status).toBe(409);
   });
 
   it("404s runs for unknown workflow", async () => {
-    const response = await createRun(jsonRequest("POST", `${BASE}/api/workflows/ghost/runs`, { input: {} }), routeCtx({ id: "ghost" }));
+    const response = await createRun(
+      jsonRequest("POST", `${BASE}/api/workflows/ghost/runs`, { input: {} }, ownerCookie),
+      routeCtx({ id: "ghost" })
+    );
     expect(response.status).toBe(404);
   });
 
@@ -303,7 +411,10 @@ describe("POST /api/workflows/{id}/runs (execution + revision pinning)", () => {
         { type: "transform", template: "{{input.absent}}" },
       ],
     });
-    const response = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {} }), routeCtx({ id }));
+    const response = await createRun(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {} }, ownerCookie),
+      routeCtx({ id })
+    );
     expect(response.status).toBe(201);
     const body = (await response.json()) as { run: { status: string; error: string | null; steps: Array<{ ok: boolean; error?: string }> } };
     expect(body.run.status).toBe("failed");
@@ -314,36 +425,62 @@ describe("POST /api/workflows/{id}/runs (execution + revision pinning)", () => {
   it("rejects oversized inputs (400)", async () => {
     const { id } = await createWorkflowViaApi("cap", manualDefinition);
     const bigInput = { blob: "x".repeat(150_000) };
-    const response = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: bigInput }), routeCtx({ id }));
+    const response = await createRun(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: bigInput }, ownerCookie),
+      routeCtx({ id })
+    );
     expect(response.status).toBe(400);
+  });
+
+  it("401s run execution and run listing without a session", async () => {
+    const { id } = await createWorkflowViaApi("authwall", manualDefinition);
+    const postResponse = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {} }), routeCtx({ id }));
+    expect(postResponse.status).toBe(401);
+    const listResponse = await listRuns(new Request(`${BASE}/api/workflows/${id}/runs`), routeCtx({ id }));
+    expect(listResponse.status).toBe(401);
   });
 });
 
 describe("GET /api/workflows/{id}/runs and GET /api/runs/{id}", () => {
   it("lists runs and filters by revision_id; run detail has parsed steps", async () => {
     const { id, revisionId: rev1 } = await createWorkflowViaApi("listy", manualDefinition);
-    const rev2Response = await createRevision(jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: manualDefinition }), routeCtx({ id }));
+    const rev2Response = await createRevision(
+      jsonRequest("POST", `${BASE}/api/workflows/${id}/revisions`, { definition: manualDefinition }, ownerCookie),
+      routeCtx({ id })
+    );
     const rev2 = ((await rev2Response.json()) as { revision: { id: string } }).revision;
-    const runA = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {}, revision_id: rev1 }), routeCtx({ id }));
-    const runB = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {}, revision_id: rev2.id }), routeCtx({ id }));
+    const runA = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {}, revision_id: rev1 }, ownerCookie), routeCtx({ id }));
+    const runB = await createRun(jsonRequest("POST", `${BASE}/api/workflows/${id}/runs`, { input: {}, revision_id: rev2.id }, ownerCookie), routeCtx({ id }));
     const runAId = ((await runA.json()) as { run: { id: string } }).run.id;
     const runBId = ((await runB.json()) as { run: { id: string } }).run.id;
 
-    const listResponse = await listRuns(new Request(`${BASE}/api/workflows/${id}/runs`), routeCtx({ id }));
+    const listResponse = await listRuns(
+      jsonRequest("GET", `${BASE}/api/workflows/${id}/runs`, undefined, ownerCookie),
+      routeCtx({ id })
+    );
     const list = (await listResponse.json()) as { runs: Array<{ id: string }> };
     expect(list.runs.map((r) => r.id).sort()).toEqual([runAId, runBId].sort());
 
-    const pinnedResponse = await listRuns(new Request(`${BASE}/api/workflows/${id}/runs?revision_id=${rev1}`), routeCtx({ id }));
+    const pinnedResponse = await listRuns(
+      jsonRequest("GET", `${BASE}/api/workflows/${id}/runs?revision_id=${rev1}`, undefined, ownerCookie),
+      routeCtx({ id })
+    );
     const pinned = (await pinnedResponse.json()) as { runs: Array<{ id: string; revision_id: string }> };
     expect(pinned.runs.map((r) => r.id)).toEqual([runAId]);
 
-    const detail = await getRun(new Request(`${BASE}/api/runs/${runAId}`), routeCtx({ id: runAId }));
+    const detail = await getRun(
+      jsonRequest("GET", `${BASE}/api/runs/${runAId}`, undefined, ownerCookie),
+      routeCtx({ id: runAId })
+    );
     expect(detail.status).toBe(200);
     const detailBody = (await detail.json()) as { run: { id: string; revision_id: string; steps: Array<{ index: number; type: string }> } };
     expect(detailBody.run.revision_id).toBe(rev1);
     expect(detailBody.run.steps.map((s) => s.type)).toEqual(["trigger", "transform"]);
 
-    const missing = await getRun(new Request(`${BASE}/api/runs/none`), routeCtx({ id: "none" }));
+    const missing = await getRun(
+      jsonRequest("GET", `${BASE}/api/runs/none`, undefined, ownerCookie),
+      routeCtx({ id: "none" })
+    );
     expect(missing.status).toBe(404);
   });
 });
@@ -383,6 +520,13 @@ describe("POST /api/hooks/{workflowId}", () => {
     const empty = await createWorkflowViaApi("no-revs-hook");
     const emptyResponse = await postHook(jsonRequest("POST", `${BASE}/api/hooks/${empty.id}`, {}), routeCtx({ workflowId: empty.id }));
     expect(emptyResponse.status).toBe(409);
+  });
+
+  it("stays public after the auth change (no cookie, other users' workflows too)", async () => {
+    const { id } = await createWorkflowViaApi("public-hook", webhookDefinition);
+    // No cookie at all:
+    const anonResponse = await postHook(jsonRequest("POST", `${BASE}/api/hooks/${id}`, { event: "anon" }), routeCtx({ workflowId: id }));
+    expect(anonResponse.status).toBe(200);
   });
 });
 

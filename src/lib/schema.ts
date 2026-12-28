@@ -3,8 +3,17 @@
  * immutable revision; these types are the validated shape the engine executes.
  */
 
-export type TriggerKind = "webhook" | "manual";
+export type TriggerKind = "webhook" | "manual" | "schedule";
 export type ConditionOp = "eq" | "neq" | "gt" | "lt" | "contains" | "exists";
+
+/**
+ * Schedule trigger spec. Exactly one of `every` (fixed interval, minutes) or
+ * `cron` (5-field minute-granularity cron, evaluated in UTC) must be present.
+ */
+export interface ScheduleSpec {
+  every?: number;
+  cron?: string;
+}
 
 /**
  * A condition operand is either a literal JSON value or a context reference
@@ -15,6 +24,8 @@ export type Operand = string | number | boolean | null;
 export interface TriggerNode {
   type: "trigger";
   trigger: TriggerKind;
+  /** Only valid when trigger === "schedule"; strictly validated. */
+  spec?: ScheduleSpec;
   id?: string;
 }
 
@@ -110,3 +121,9 @@ export const MAX_TIMEOUT_MS = 60_000;
 export const MAX_RESPONSE_BYTES = 1_048_576;
 /** Step log output previews are truncated to ~500 chars. */
 export const OUTPUT_PREVIEW_CHARS = 500;
+
+// Schedule trigger bounds.
+/** Shortest schedule interval: 1 minute. */
+export const MIN_EVERY_MINUTES = 1;
+/** Longest schedule interval: one year, in minutes. */
+export const MAX_EVERY_MINUTES = 525_600;

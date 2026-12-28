@@ -25,6 +25,14 @@ export class ConflictError extends Error {
   }
 }
 
+/** Thrown when an endpoint requires a session and none (or an expired one) was presented. */
+export class UnauthorizedError extends Error {
+  override name = "UnauthorizedError";
+  constructor(message: string) {
+    super(message);
+  }
+}
+
 /** Thrown when an outbound HTTP request targets a non-public address. */
 export class SsrfError extends Error {
   override name = "SsrfError";
