@@ -1,0 +1,19 @@
+# dependencies / build output
+node_modules/
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# dev fallback store
+data/
+*.jsonl
+
+# env
+.env
+.env.*
+!.env.example
+
+# misc
+.DS_Store
+npm-debug.log*
