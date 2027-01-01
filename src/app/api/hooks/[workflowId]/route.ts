@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { getStore } from "@/lib/storage";
 import { handleRoute, immutableResponse, jsonResponse, readHookInput } from "@/lib/http";
 import { ConflictError, NotFoundError } from "@/lib/errors";
@@ -6,6 +7,38 @@ import { executeRun } from "@/lib/runner";
 export const dynamic = "force-dynamic";
 
 const ALLOWED = ["POST"];
+
+/**
+ * Hook hardening:
+ * - Rate limit: 10 executions per minute per workflow (in-memory, per
+ *   instance on serverless; a shared store can replace this later).
+ * - Optional shared secret: when FLOWLOCK_HOOK_SECRET is set, callers must
+ *   send it as the `x-hook-secret` header (or `?secret=`). When unset, the
+ *   unguessable workflow id remains the credential, as documented.
+ */
+const WINDOW_MS = 60_000;
+const MAX_PER_WINDOW = 10;
+const hits = new Map<string, number[]>();
+function rateLimited(workflowId: string): boolean {
+  const now = Date.now();
+  const recent = (hits.get(workflowId) ?? []).filter((t) => now - t < WINDOW_MS);
+  if (recent.length >= MAX_PER_WINDOW) {
+    hits.set(workflowId, recent);
+    return true;
+  }
+  recent.push(now);
+  hits.set(workflowId, recent);
+  return false;
+}
+function hookSecretOk(request: Request): boolean {
+  const required = process.env.FLOWLOCK_HOOK_SECRET?.trim();
+  if (!required) return true;
+  const presented =
+    request.headers.get("x-hook-secret") ?? new URL(request.url).searchParams.get("secret") ?? "";
+  const a = Buffer.from(presented);
+  const b = Buffer.from(required);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 interface RouteContext {
   params: Promise<{ workflowId: string }>;
@@ -19,6 +52,15 @@ interface RouteContext {
 export async function POST(request: Request, context: RouteContext): Promise<Response> {
   return handleRoute(async () => {
     const { workflowId } = await context.params;
+    if (!hookSecretOk(request)) {
+      return jsonResponse({ error: "invalid or missing hook secret" }, { status: 401 });
+    }
+    if (rateLimited(workflowId)) {
+      return jsonResponse(
+        { error: "rate limit exceeded for this workflow (10 per minute)" },
+        { status: 429, headers: { "retry-after": "60" } },
+      );
+    }
     const store = getStore();
     await store.init();
     const workflow = await store.getWorkflow(workflowId);
