@@ -8,8 +8,27 @@ import { getCurrentUser } from "@/lib/session-server";
 export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
-  title: "flowlock",
+  title: "Flowlock",
   description: "Workflow automation you can read but can't touch.",
+};
+
+const jsonLd = {
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      name: "Flowlock",
+      url: "https://flowlock-shayan.vercel.app",
+      description: "Workflow automation you can read but can't touch.",
+    },
+    {
+      "@type": "SoftwareApplication",
+      name: "Flowlock",
+      url: "https://flowlock-shayan.vercel.app",
+      description:
+        "Immutable-by-design workflow automation: an edit is a new revision and every run is audited against the exact revision that produced it.",
+    },
+  ],
 };
 
 function StorageBanner(): ReactNode {
@@ -48,6 +67,10 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <body>
+        <script
+          type="application/ld+json"
+          dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+        />
         <header className="site-header">
           <Link href="/" className="brand">
             flowlock

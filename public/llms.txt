@@ -1,0 +1,23 @@
+# flowlock
+
+flowlock is a small workflow automation engine, inspired by tools like n8n,
+built around one hard rule: workflows are immutable. Anyone with read access
+can see exactly what a workflow does — every node, every URL, every
+condition. Nothing can be changed after creation: an edit is a new revision,
+and every run is audited against the exact revision that produced it. There
+are no edit or delete operations on the API (PATCH/PUT/DELETE return 405
+"immutable by design"), and revisions live in an append-only table guarded
+by SQLite triggers.
+
+Workflows are private to their creator; building and inspecting them
+requires a session. The first registered user becomes the owner; after that
+registration can be closed with FLOWLOCK_REGISTRATION=closed.
+
+Live site: https://flowlock-shayan.vercel.app
+
+## Key links
+
+- Landing page: https://flowlock-shayan.vercel.app/
+- Sign in: https://flowlock-shayan.vercel.app/signin
+- Workflow builder: https://flowlock-shayan.vercel.app/workflows/new
+- Source: https://github.com/webdevshayan/flowlock
