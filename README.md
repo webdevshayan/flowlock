@@ -92,9 +92,9 @@ A definition starts with exactly one trigger node. The builder wire form is `{"t
 **Schedule spec** (validated strictly; errors name the field and the range):
 
 - `every` — integer minutes, `1`–`525600` (one year). Next run = last run (or creation time) + N minutes.
-- `cron` — 5-field, minute-granularity, **evaluated in UTC**: minute, hour, day-of-month, month, day-of-week. Fields accept numbers, `*`, `*/n`, ranges (`a-b`), lists (`a,b,c`) and stepped ranges (`a-b/n`). Day-of-week accepts `0`–`7` (both `0` and `7` are Sunday). No names (`@hourly`, `JAN`). When both day-of-month and day-of-week are restricted, the Vixie-cron OR rule applies (the day matches if either field matches). There is no DST handling: a `30 2 * * *` cron fires at 02:30 UTC every day.
+- `cron`, 5-field, minute-granularity, **evaluated in UTC**: minute, hour, day-of-month, month, day-of-week. Fields accept numbers, `*`, `*/n`, ranges (`a-b`), lists (`a,b,c`) and stepped ranges (`a-b/n`). Day-of-week accepts `0`–`7` (both `0` and `7` are Sunday). No names (`@hourly`, `JAN`). When both day-of-month and day-of-week are restricted, the Vixie-cron OR rule applies (the day matches if either field matches). There is no DST handling: a `30 2 * * *` cron fires at 02:30 UTC every day.
 
-Creating a workflow with a schedule trigger (or deploying a revision whose trigger is `schedule`) atomically replaces the workflow's row in the `schedules` table — engine-internal state, **not** immutable revision data — with `next_run_at` computed from now. Deploying a webhook/manual revision deletes the row.
+Creating a workflow with a schedule trigger (or deploying a revision whose trigger is `schedule`) atomically replaces the workflow's row in the `schedules` table — engine-internal state, **not** immutable revision data, with `next_run_at` computed from now. Deploying a webhook/manual revision deletes the row.
 
 ## 24/7 listening
 
@@ -132,9 +132,9 @@ Every workflow has a drag-and-drop canvas at `/workflows/{id}/edit` (linked from
 - **Palette → canvas.** Drag a card from the left palette onto the canvas (or click it) — Triggers (webhook / manual / schedule), Actions (HTTP request / transform), Logic (condition). Each card shows a live summary of its config.
 - **Connect one node to the next.** Drag between handles to build the chain. Condition nodes expose two labelled source handles, `then` and `else`. Invalid connections are rejected live: triggers can't receive edges, steps can't fan out or merge (the flow is a chain, not a mesh), and a condition's `then`/`else` handle each connect to exactly one node.
 - **Config drawer.** Selecting a node opens a drawer with its fields (method, URL, headers JSON, body, timeout, template, condition operands, schedule spec) and inline help. Webhook nodes show their public endpoint.
-- **Deploy.** The `Deploy changes` button compiles the drawing into the next immutable revision (server-side validation runs again — the canvas cannot deploy anything the JSON path can't). Deploy refuses with a specific message when the graph is invalid (unconnected step, missing trigger, loop, unlabelled branch, bad URL/spec).
-- **Run latest with badges.** `Run latest` executes the deployed revision and pins every audit step onto its canvas node — green/red badges per step, plus a bottom audit panel with timings, output previews and a link to the full run record.
-- **Layout persists.** Node positions autosave (debounced `PUT /api/workflows/{id}/layout`) and are UI state only — they never touch the immutable revisions. JSON-deployed workflows decompile into a graph automatically, with ids preserved when present, so they open on the canvas too.
+- **Deploy.** The `Deploy changes` button compiles the drawing into the next immutable revision (server-side validation runs again, the canvas cannot deploy anything the JSON path can't). Deploy refuses with a specific message when the graph is invalid (unconnected step, missing trigger, loop, unlabelled branch, bad URL/spec).
+- **Run latest with badges.** `Run latest` executes the deployed revision and pins every audit step onto its canvas node, green/red badges per step, plus a bottom audit panel with timings, output previews and a link to the full run record.
+- **Layout persists.** Node positions autosave (debounced `PUT /api/workflows/{id}/layout`) and are UI state only, they never touch the immutable revisions. JSON-deployed workflows decompile into a graph automatically, with ids preserved when present, so they open on the canvas too.
 
 Node ids (`webhook_1`, `http_2`, ...) double as output aliases: a transform can reference `{{outputs.http_1.body_json.value}}` exactly like the JSON path. Both branches of a condition must contain at least one step (use a transform as a no-op).
 
@@ -156,9 +156,9 @@ A definition is a JSON object with a `nodes` array. The first node must be the s
 ```
 
 - **`trigger`** — `{type: "trigger", trigger: "webhook" | "manual" | "schedule", spec?}`. Exactly one, first. `schedule` requires `spec: {every}` or `spec: {cron}` (see *Triggers* above). Webhook workflows expose `POST /api/hooks/{workflowId}`; all kinds can run via `POST /api/workflows/{id}/runs`.
-- **`http.request`** — `{url, method?, headers?, body?, timeout_ms?}`. SSRF-safe: only `http`/`https`; private, loopback, link-local (incl. cloud metadata `169.254.169.254`) and unique-local ranges are blocked, with DNS resolution fail-closed; redirects are rejected; responses are capped at ~1MB. Non-2xx responses do not fail the step — branch on `outputs.N.status` with a `condition` instead.
-- **`transform`** — `{template}`. Substitutes `{{dot.path}}` references from the execution context: `{{input.*}}` (run input), `{{outputs.N.*}}` (output of step N, or a node `id` alias), `{{last}}` (previous step's output). Unresolved references fail the step. `null` formats as an empty string; objects format as JSON.
-- **`condition`** — `{left, op, right, then: Node[], else: Node[]}`. Ops: `eq`, `neq`, `gt`, `lt`, `contains`, `exists`. Operands are literals or `{{path}}` references. `exists` is the only op that tolerates a missing path (that is its purpose); the others fail the run on unresolved references. Only the matching branch executes; branch steps continue the same step-log index sequence.
+- **`http.request`** — `{url, method?, headers?, body?, timeout_ms?}`. SSRF-safe: only `http`/`https`; private, loopback, link-local (incl. cloud metadata `169.254.169.254`) and unique-local ranges are blocked, with DNS resolution fail-closed; redirects are rejected; responses are capped at ~1MB. Non-2xx responses do not fail the step, branch on `outputs.N.status` with a `condition` instead.
+- **`transform`**, `{template}`. Substitutes `{{dot.path}}` references from the execution context: `{{input.*}}` (run input), `{{outputs.N.*}}` (output of step N, or a node `id` alias), `{{last}}` (previous step's output). Unresolved references fail the step. `null` formats as an empty string; objects format as JSON.
+- **`condition`**, `{left, op, right, then: Node[], else: Node[]}`. Ops: `eq`, `neq`, `gt`, `lt`, `contains`, `exists`. Operands are literals or `{{path}}` references. `exists` is the only op that tolerates a missing path (that is its purpose); the others fail the run on unresolved references. Only the matching branch executes; branch steps continue the same step-log index sequence.
 
 Every step logs `{index, type, ok, ms, output_preview (≈500 chars), error?}`. The engine enforces `FLOWLOCK_MAX_STEPS` and a per-step `AbortController` timeout (`FLOWLOCK_STEP_TIMEOUT_MS`, overridable per node via `timeout_ms`).
 
@@ -184,7 +184,7 @@ Every step logs `{index, type, ok, ms, output_preview (≈500 chars), error?}`. 
 | `POST` | `/api/scheduler/tick` | public, optional bearer | Executes due schedules (cap 25). See *24/7 listening*. |
 | any of `PATCH`/`PUT`/`DELETE` | any workflow, revision or run endpoint | — | `405` with `{"error": "immutable by design"}` and an `Allow` header. |
 
-Errors are `{"error": message}` with `400` (invalid JSON/definition/input), `401` (`sign in required` on protected endpoints), `404` (unknown id — also for other users' workflows), `405` (immutability), `409` (conflict, e.g. email taken), `429` (sign-in throttled). Runs that fail during execution still return `201` — the failure is data (`run.status: "failed"`, `run.error`), not a transport error.
+Errors are `{"error": message}` with `400` (invalid JSON/definition/input), `401` (`sign in required` on protected endpoints), `404` (unknown id — also for other users' workflows), `405` (immutability), `409` (conflict, e.g. email taken), `429` (sign-in throttled). Runs that fail during execution still return `201`, the failure is data (`run.status: "failed"`, `run.error`), not a transport error.
 
 ## Data model
 
@@ -218,11 +218,11 @@ Requires Node >= 22.13 (the migration tests use the built-in `node:sqlite`).
 - **Scheduler precision.** Runs fire on ticks, not on the exact due second: a tick every minute gives minute-level precision, and missed slots fire once on the next tick (no backlog catch-up; `every` math restarts from the claim time).
 - **Cron is UTC-only**, no DST handling, no seconds/year/names — by design; the parser is deliberately minimal and strictly validated.
 - **DNS rebinding TOCTOU.** The SSRF guard resolves and validates before `fetch`, which resolves again internally. Full protection would require pinning the connection to validated addresses.
-- **Sign-in rate limiting is in-memory**, per process instance — best-effort in serverless. Real per-IP throttling belongs at the edge/proxy layer.
-- **Registration has no email verification** — it's a plain POST; the owner controls whether registration is open at all via `FLOWLOCK_REGISTRATION`.
-- **Roles are labels, not permissions yet** — owner/member is recorded (first user = owner), but every signed-in user currently has the same capabilities over their own workflows; legacy unowned workflows are visible to all signed-in users.
+- **Sign-in rate limiting is in-memory**, per process instance, best-effort in serverless. Real per-IP throttling belongs at the edge/proxy layer.
+- **Registration has no email verification**, it's a plain POST; the owner controls whether registration is open at all via `FLOWLOCK_REGISTRATION`.
+- **Roles are labels, not permissions yet**, owner/member is recorded (first user = owner), but every signed-in user currently has the same capabilities over their own workflows; legacy unowned workflows are visible to all signed-in users.
 - **No code-node / custom JS.** By design.
-- **The visual graph is a chain.** Branching is condition-only, no fan-in merges and no loops on the canvas — merge-style topologies still work through the JSON API's nested conditions but are not drawable (yet).
+- **The visual graph is a chain.** Branching is condition-only, no fan-in merges and no loops on the canvas, merge-style topologies still work through the JSON API's nested conditions but are not drawable (yet).
 - **The editor deploys revisions rather than running drafts.** "Run latest" executes the deployed revision; a draft with unsaved changes must be deployed first. This keeps every run auditable against an exact immutable revision.
 
 ## License
